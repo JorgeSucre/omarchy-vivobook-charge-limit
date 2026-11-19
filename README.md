@@ -1,15 +1,48 @@
-# Charge Limit (assem.charge-limit)
+# Omarchy VivoBook Charge Limit
 
-Caps battery charging to preserve battery health, using the kernel's native
-`charge_control_end_threshold` (ASUS `asus-wmi` driver). No asusctl or asusd.
+Plugin id: `jorgesucre.vivobook-charge-limit`
 
-The controls live **inside Omarchy's own battery popup**: there is no extra bar icon. The plugin is an
-Omarchy clone of the built-in Power widget (`omarchy.power`), the same mechanism as
-`omarchy plugin clone`: enabling it swaps it into the Power widget's slot, and disabling it puts the
-original back. Its popup is Omarchy's Power popup unchanged, plus one *Charge limit* section.
+Native battery charge limit management for ASUS VivoBook laptops on Omarchy Linux, integrated into
+the original Power popup. It caps charging to preserve battery health using the kernel's own
+`charge_control_end_threshold` (ASUS `asus-wmi` driver). It does not use asusctl or asusd.
 
-Developed for the ASUS Vivobook 14 **X1404VA** (BIOS 314, kernel 7.2, Omarchy 4.0.0.alpha).
-Works on any laptop whose battery exposes `/sys/class/power_supply/BAT*/charge_control_end_threshold`.
+The controls live **inside Omarchy's own battery popup**, so there is no extra bar icon. The plugin
+declares `clonedFrom: omarchy.power`, Omarchy's standard way to replace a built-in widget. When you
+enable it, it takes the Power widget's slot. When you disable it, Omarchy's original Power widget
+comes back. The popup is Omarchy's Power popup unchanged, plus one *Charge limit* section.
+
+## Tested hardware
+
+| | |
+|---|---|
+| Laptop | ASUS VivoBook 14 **X1404VA** (BIOS 314) |
+| Kernel | 7.2 (`asus-wmi`) |
+| Omarchy | 4.0.0.alpha |
+
+This is the **only model tested**. Other ASUS VivoBook or ASUS laptops may work if their battery
+exposes `/sys/class/power_supply/BAT*/charge_control_end_threshold`, but they have not been tested
+and are not claimed to work. On a laptop without that file, the section says so and shows no
+controls. Reports from other models are welcome.
+
+## Requirements
+
+- Omarchy with the shell plugin system (built and tested on 4.0.0.alpha).
+- A battery that exposes `charge_control_end_threshold` (on ASUS, the `asus-wmi` kernel driver).
+- `bash`, `systemd` and `polkit` (`pkexec`), all present on a standard Omarchy install.
+- Root access once, to install the backend.
+- No other tool managing the charge threshold. The installer checks for asusd/asusctl, TLP
+  thresholds, UPower's threshold, and other units or rules that write it.
+
+## Limitations
+
+- Only the end threshold (50–100%) is set. There is no start threshold.
+- The limit comes from the kernel and firmware, not from this plugin. The X1404VA pauses charging
+  above the limit, but it does not discharge down to the limit while plugged in.
+- Some firmware rounds or refuses values. The plugin reports the value the battery actually reports
+  and leaves the saved setting unchanged.
+- It replaces the Power widget's slot. Do not enable another plugin that also clones
+  `omarchy.power`, including the older `assem.charge-limit`. Only one of them can own the slot.
+- The backend is installed separately, with `sudo`. A plugin cannot do this by itself.
 
 ```
  Bar:  … 󰂂 …            (one icon: the Power widget, now served by this plugin)
@@ -95,8 +128,16 @@ the battery service or its low-battery warnings.
 
 ## Install
 
-1. Install the backend (once, as root):
+1. Add the plugin:
    ```bash
+   omarchy plugin add https://github.com/JorgeSucre/omarchy-vivobook-charge-limit
+   ```
+   Do not enable it yet. Omarchy clones it to
+   `~/.config/omarchy/plugins/jorgesucre.vivobook-charge-limit`.
+
+2. Read the backend scripts in `system/`, then install the backend (once, as root):
+   ```bash
+   cd ~/.config/omarchy/plugins/jorgesucre.vivobook-charge-limit
    sudo ./system/install.sh                   # default limit 80%; each change asks for a password
    sudo ./system/install.sh --limit 60        # other starting limit (new installs only)
    sudo ./system/install.sh --passwordless    # opt in: wheel users change it without a password
@@ -107,11 +148,9 @@ the battery service or its low-battery warnings.
    The install is a transaction: if any step fails, every file and the unit state go back to how they
    were, and the battery threshold is not touched. Re-running it upgrades and keeps your config.
 
-2. Add the plugin and switch the Power widget to it:
+3. Enable it, which switches the Power widget to it:
    ```bash
-   ln -s "$PWD" ~/.config/omarchy/plugins/assem.charge-limit    # or: omarchy plugin add <repo url>
-   omarchy-shell shell rescanPlugins
-   omarchy plugin enable assem.charge-limit
+   omarchy plugin enable jorgesucre.vivobook-charge-limit
    ```
    Enabling a `clonedFrom: omarchy.power` plugin replaces the Power entry in your bar layout in place,
    and `omarchy-shell omarchy.power …` IPC calls are routed to it. There is still one battery icon.
@@ -127,9 +166,9 @@ Verify: click the battery icon. The popup is the usual one, with a *Charge limit
 ## Remove / roll back
 
 ```bash
-omarchy plugin disable assem.charge-limit      # puts Omarchy's own Power widget back in its slot
-rm ~/.config/omarchy/plugins/assem.charge-limit  # (or omarchy plugin remove assem.charge-limit)
-sudo /usr/local/libexec/charge-limit/uninstall.sh   # optional: remove the backend, back to 100%
+omarchy plugin disable jorgesucre.vivobook-charge-limit   # puts Omarchy's own Power widget back
+omarchy plugin remove jorgesucre.vivobook-charge-limit    # deletes the plugin folder
+sudo /usr/local/libexec/charge-limit/uninstall.sh         # remove the backend, back to 100%
 #   --keep-limit: leave the threshold; --keep-config: keep /etc/charge-limit.conf
 ```
 
@@ -156,4 +195,6 @@ tests/run.sh    # backend + popup integration + node model tests; offline, as a 
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). This project started from Assem130's asusctl-based charge-limit plugin.
+The backend has since been rewritten to be native and is independent of it. Their copyright notice
+is kept as the license requires. The Power popup files come from Omarchy (MIT).

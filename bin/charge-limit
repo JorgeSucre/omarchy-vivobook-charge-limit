@@ -1,5 +1,5 @@
 #!/bin/bash
-# Battery charge limit helper for the assem.charge-limit Omarchy plugin.
+# Battery charge limit helper for the Omarchy VivoBook Charge Limit plugin (jorgesucre.vivobook-charge-limit).
 # Reads the kernel's charge_control_end_threshold directly; changes go through
 # the root-owned charge-limit-helper via pkexec (polkit action
 # org.omarchy.charge-limit.set). The backend in system/ applies the saved limit

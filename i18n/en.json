@@ -1,7 +1,7 @@
 {
   "title": "Charge limit",
   "unsupported": "This laptop does not expose a battery charge threshold (charge_control_end_threshold), so a charge limit cannot be set here.",
-  "setup.hint": "The charge limit service is not installed. Install it from the plugin folder with: sudo ./system/install.sh",
+  "setup.hint": "The charge limit service is not installed. Install it with: sudo ~/.config/omarchy/plugins/jorgesucre.vivobook-charge-limit/system/install.sh",
   "preset.longevity": "Longevity",
   "preset.balanced": "Balanced",
   "preset.full": "Full",

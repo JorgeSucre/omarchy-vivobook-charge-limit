@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "id": "assem.charge-limit",
-  "name": "Power with Charge Limit",
-  "version": "3.0.0",
-  "author": "Jorge Luis Borrayo De Anda (fork of Assem130/omarchy-charge-limit)",
+  "id": "jorgesucre.vivobook-charge-limit",
+  "name": "Omarchy VivoBook Charge Limit",
+  "version": "1.0.0",
+  "author": "Jorge Luis Borrayo De Anda",
   "license": "MIT",
-  "description": "Omarchy's own battery popup (omarchy.power) with a native ASUS battery charge-limit section. Replaces the built-in Power widget in place; disabling it restores the original.",
+  "description": "Native battery charge limit management for ASUS VivoBook laptops on Omarchy Linux, integrated into the original Power popup.",
   "kinds": [
     "bar-widget"
   ],
@@ -13,7 +13,7 @@
     "barWidget": "Panel.qml"
   },
   "barWidget": {
-    "displayName": "Power with Charge Limit",
+    "displayName": "Power (VivoBook Charge Limit)",
     "description": "Battery, power profile, system stats and the battery charge limit",
     "category": "System",
     "allowMultiple": false

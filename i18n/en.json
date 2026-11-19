@@ -15,7 +15,7 @@
   "custom": "Custom",
   "apply": "Apply %1%",
   "setup.button": "Install charge limit",
-  "setup.hint": "Installs a small system service that applies the limit at boot and after waking from sleep, and lets this panel change it. Asks for your password once.",
+  "setup.hint": "Installs a small system service that applies the limit at boot and after waking from sleep. Installing and each change ask for an admin password (remembered for a few minutes).",
   "setup.failed": "Setup was cancelled or failed.",
   "set.failed": "Could not change the limit.",
   "health": "Health",
@@ -42,5 +42,18 @@
   "fan.rpm": "%1 RPM",
   "status.off": "Limit off · charging to 100%",
   "toggle.off": "Turn limit off",
-  "toggle.on": "Turn limit on (%1%)"
+  "toggle.on": "Turn limit on (%1%)",
+  "status.configInvalid": "Config file is invalid",
+  "saved": "Saved limit",
+  "saved.none": "Not set",
+  "saved.invalid": "Invalid",
+  "saved.off": "Off (%1)",
+  "service": "Boot service",
+  "service.enabled": "Enabled",
+  "service.disabled": "Disabled",
+  "service.failed": "Failed",
+  "warn.configInvalid": "/etc/charge-limit.conf is invalid, so the limit is not applied at boot. Pick a limit to rewrite it.",
+  "warn.serviceFailed": "The charge limit service failed. See: journalctl -u charge-limit -u charge-limit-resume",
+  "warn.serviceDisabled": "The boot or resume service is disabled, so the limit is not restored after a reboot or sleep.",
+  "warn.mismatch": "The battery reports %1%, but the saved setting is %2%."
 }

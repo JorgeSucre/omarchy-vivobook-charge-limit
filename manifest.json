@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "id": "assem.charge-limit",
   "name": "Charge Limit",
-  "version": "1.0.0",
-  "author": "Assem130",
+  "version": "2.0.0",
+  "author": "Jorge Luis Borrayo De Anda (fork of Assem130/omarchy-charge-limit)",
   "license": "MIT",
   "description": "Cap battery charging on ASUS laptops through the kernel charge threshold (60/80/100% or custom) to preserve battery health.",
   "kinds": [

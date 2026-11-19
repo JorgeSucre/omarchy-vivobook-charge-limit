@@ -36,6 +36,32 @@ Panel {
   readonly property bool limitEnabled: info.enabled !== "no"
   readonly property int configured: parseInt(info.configured, 10) || 80
   readonly property bool persistent: info.persistent === "yes"
+  // "present" | "missing" | "invalid"; boot/resume: enabled | disabled | failed | unknown
+  readonly property string configState: String(info.config || "missing")
+  readonly property string bootState: String(info.boot || "disabled")
+  readonly property string resumeState: String(info.resume || "disabled")
+  readonly property bool mismatch: info.mismatch === "yes"
+
+  function savedText() {
+    if (configState === "invalid") return strings.t("saved.invalid")
+    if (configState !== "present") return strings.t("saved.none")
+    var v = num(configured) + "%"
+    return limitEnabled ? v : strings.t("saved.off").arg(v)
+  }
+  function serviceText() {
+    if (bootState === "failed" || resumeState === "failed") return strings.t("service.failed")
+    if (bootState === "enabled" && resumeState === "enabled") return strings.t("service.enabled")
+    if (bootState === "unknown" || resumeState === "unknown") return "—"
+    return strings.t("service.disabled")
+  }
+  function warningText() {
+    if (!installed) return ""
+    if (configState === "invalid") return strings.t("warn.configInvalid")
+    if (bootState === "failed" || resumeState === "failed") return strings.t("warn.serviceFailed")
+    if (bootState !== "enabled" || resumeState !== "enabled") return strings.t("warn.serviceDisabled")
+    if (mismatch) return strings.t("warn.mismatch").arg(num(limit)).arg(num(limitEnabled ? configured : 100))
+    return ""
+  }
   readonly property int capacity: parseInt(info.capacity, 10) || 0
   readonly property bool busy: setProc.running || setupProc.running
 
@@ -67,6 +93,7 @@ Panel {
     if (info.present === undefined) return ""
     if (!supported) return strings.t("status.unsupported")
     if (!installed) return strings.t("status.setup")
+    if (configState === "invalid") return strings.t("status.configInvalid")
     if (info.status === "Discharging") return strings.t("status.onBattery")
     if (!limitEnabled) return strings.t("status.off")
     if (limit >= 100) return strings.t("status.full")
@@ -536,6 +563,15 @@ Panel {
         }
 
         PlainText {
+          visible: root.supported && root.warningText() !== ""
+          width: parent.width
+          wrapMode: Text.WordWrap
+          color: Commons.Color.accent
+          font.pixelSize: Style.font.bodySmall
+          text: root.warningText()
+        }
+
+        PlainText {
           visible: root.error !== ""
           width: parent.width
           wrapMode: Text.WordWrap
@@ -557,12 +593,14 @@ Panel {
             spacing: Style.spacing.labelGap
             InfoPair { label: strings.t("charge"); value: root.info.capacity ? root.num(root.capacity) + "%" : "—" }
             InfoPair { label: strings.t("health"); value: root.info.health ? root.num(parseInt(root.info.health, 10)) + "%" : "—" }
+            InfoPair { visible: root.installed; label: strings.t("saved"); value: root.savedText() }
           }
           Column {
             width: (parent.width - parent.spacing) / 2
             spacing: Style.spacing.labelGap
             InfoPair { label: strings.t("cycles"); value: root.info.cycles ? root.num(parseInt(root.info.cycles, 10)) : "—" }
             InfoPair { label: strings.t("persist"); value: root.persistent ? strings.t("yes") : strings.t("no") }
+            InfoPair { visible: root.installed; label: strings.t("service"); value: root.serviceText() }
           }
         }
       }

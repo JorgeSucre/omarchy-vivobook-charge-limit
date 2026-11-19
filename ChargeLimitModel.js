@@ -65,7 +65,11 @@ function viewState(status, live) {
     mismatch: s.mismatch === "yes",
     health: intOrNull(s.health),
     capacity: null,
+    // Battery vs limit, from the kernel's own status (not assumed firmware
+    // behaviour): "" | "paused" | "draining" | "holding". See chargeState().
+    chargeState: "",
     aboveLimit: false,
+    persistState: "no",   // "yes" | "no" | "mismatch"
     warning: ""
   }
   if (s.present !== "yes") return v
@@ -74,25 +78,65 @@ function viewState(status, live) {
   v.mode = v.configState === "invalid" ? "configInvalid" : "ready"
 
   // Persistent only when the backend says so: valid config and both units
-  // enabled and not failed. Never inferred from files existing.
-  v.persistent = s.persistent === "yes" && v.configState === "present"
+  // enabled and not failed, and the hardware actually holds the saved value.
+  // Never inferred from files existing; a mismatch is its own state.
+  var setupOk = s.persistent === "yes" && v.configState === "present"
     && v.boot === "enabled" && v.resume === "enabled"
+  v.persistState = !setupOk ? "no" : (v.mismatch ? "mismatch" : "yes")
+  v.persistent = v.persistState === "yes"
 
   var pct = Number(l.percentage)
   v.capacity = isFinite(pct) && l.percentage !== null && l.percentage !== undefined
     ? Math.round(Math.max(0, Math.min(100, pct))) : intOrNull(s.capacity)
 
-  // Above the limit on AC: the firmware stops charging and the laptop runs
-  // from the battery until it drains to the limit. Only on AC, only with a
-  // real limit, and only when clearly above it (UPower rounds).
-  v.aboveLimit = l.onBattery !== true && v.limit !== null && v.limit < MAX
-    && v.capacity !== null && v.capacity > v.limit + 1 && s.status !== "Charging"
+  v.chargeState = chargeState(l.onBattery === true, v.limit, v.capacity, s.status)
+  v.aboveLimit = v.chargeState === "paused" || v.chargeState === "draining"
 
   if (v.mode === "configInvalid") v.warning = "warn.configInvalid"
   else if (v.boot === "failed" || v.resume === "failed") v.warning = "warn.serviceFailed"
   else if (v.boot !== "enabled" || v.resume !== "enabled") v.warning = "warn.serviceDisabled"
   else if (v.mismatch) v.warning = "warn.mismatch"
   return v
+}
+
+// Battery vs limit while plugged in, judged only from what the kernel reports
+// (sysfs status), never from assumed firmware behaviour:
+//   "paused"   on AC, clearly above the limit, kernel says not charging
+//              (ASUS firmware typically pauses charging; observed "Holding"
+//              on the X1404VA at 79% with a 60% limit)
+//   "draining" on AC, clearly above the limit, kernel says Discharging
+//              (only shown when the hardware actually reports it)
+//   "holding"  on AC, at the limit (within 1%), not charging
+//   ""         on battery, charging, no limit, or unknown values
+function chargeState(onBattery, limit, capacity, status) {
+  if (onBattery || limit === null || limit >= MAX || capacity === null) return ""
+  var st = String(status || "")
+  if (st === "Charging") return ""
+  if (capacity > limit + 1) {
+    if (st === "Discharging") return "draining"
+    if (st === "Not charging" || st === "Full") return "paused"
+    return ""
+  }
+  if (capacity >= limit - 1 && (st === "Not charging" || st === "Full")) return "holding"
+  return ""
+}
+
+// The single place a click turns into a command. null means: do nothing (no
+// process, no polkit prompt). A preset or Apply that matches what is already
+// in force (hardware == saved, limit on) is a no-op; with a mismatch, the same
+// click re-applies to repair it.
+function commandFor(view, value, cli, busy) {
+  if (!view || view.mode !== "ready" && view.mode !== "configInvalid") return null
+  if (busy) return null
+  var v = validLimit(value)
+  if (v === null) return null
+  if (isInForce(view, v)) return null
+  return [String(cli), "set", String(v)]
+}
+
+function isInForce(view, value) {
+  return !!view && view.mode === "ready" && view.limit === value && !view.mismatch
+    && view.configState === "present" && view.enabled && view.configured === value
 }
 
 // What the bar on top of the section shows.
@@ -114,12 +158,22 @@ function serviceKey(view) {
   return "service.disabled"
 }
 
-// Apply is offered only for a valid value that differs from the hardware.
+// Apply is offered only when clicking it would run something.
 function canApply(view, pending, busy) {
-  if (!view || view.mode !== "ready" && view.mode !== "configInvalid") return false
-  if (busy) return false
-  var v = validLimit(pending)
-  return v !== null && v !== view.limit
+  return commandFor(view, pending, "cli", busy) !== null
+}
+
+function persistKey(view) {
+  return view.persistState === "yes" ? "yes" : view.persistState === "mismatch" ? "persist.mismatch" : "no"
+}
+
+function chargeStateKeys(view) {
+  switch (view.chargeState) {
+    case "paused": return { status: "state.paused", hint: "hint.paused" }
+    case "draining": return { status: "state.draining", hint: "hint.draining" }
+    case "holding": return { status: "state.holding", hint: "" }
+    default: return null
+  }
 }
 
 // Result of `charge-limit set N` (exit code), judged against the status read
@@ -151,6 +205,8 @@ if (typeof module !== "undefined") {
     MIN: MIN, MAX: MAX, STEP: STEP, PRESETS: PRESETS,
     parseStatus: parseStatus, validLimit: validLimit, snapSlider: snapSlider,
     viewState: viewState, headerValue: headerValue, savedKey: savedKey,
-    serviceKey: serviceKey, canApply: canApply, applyResult: applyResult
+    serviceKey: serviceKey, canApply: canApply, applyResult: applyResult,
+    chargeState: chargeState, commandFor: commandFor, isInForce: isInForce,
+    persistKey: persistKey, chargeStateKeys: chargeStateKeys
   }
 }

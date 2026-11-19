@@ -85,6 +85,97 @@ test("hardware/config mismatch warns", () => {
   assert.equal(v.warning, "warn.mismatch")
 })
 
+// ---------- B4: persistence is never an unqualified Yes on a mismatch ----------
+test("B4: mismatch with healthy units -> persistState mismatch, persistent false", () => {
+  const v = CL.viewState(ready({ limit: "100", configured: "60", mismatch: "yes" }), {})
+  assert.equal(v.persistState, "mismatch")
+  assert.equal(v.persistent, false)
+  assert.equal(CL.persistKey(v), "persist.mismatch")
+})
+test("B4: consistent -> yes; broken setup -> no, even if also mismatched", () => {
+  assert.equal(CL.persistKey(CL.viewState(ready(), {})), "yes")
+  assert.equal(CL.viewState(ready(), {}).persistent, true)
+  for (const over of [{ boot: "failed" }, { resume: "disabled" }, { config: "missing" }, { persistent: "no" }]) {
+    const v = CL.viewState(ready(Object.assign({ mismatch: "yes", limit: "100" }, over)), {})
+    assert.equal(v.persistState, "no", JSON.stringify(over))
+    assert.equal(CL.persistKey(v), "no")
+  }
+})
+test("B4: disabled limit (hardware 100, saved 75 off) is consistent, not a mismatch", () => {
+  const v = CL.viewState(ready({ enabled: "no", limit: "100", configured: "75", mismatch: "no" }), {})
+  assert.equal(v.persistState, "yes")
+})
+
+// ---------- B3: battery vs limit states come from the kernel status ----------
+test("B3: chargeState matrix (AC, percentage, threshold, kernel status)", () => {
+  const cases = [
+    // onBattery, limit, capacity, status, expected
+    [false, 60, 79, "Not charging", "paused"],   // the X1404VA observation: Holding at 79% / 60%
+    [false, 60, 79, "Full", "paused"],
+    [false, 60, 79, "Discharging", "draining"],  // only when the kernel really reports it
+    [false, 60, 79, "Charging", ""],
+    [false, 60, 79, "Unknown", ""],
+    [false, 60, 61, "Not charging", "holding"],  // within 1%: at the limit
+    [false, 60, 60, "Not charging", "holding"],
+    [false, 60, 59, "Not charging", "holding"],
+    [false, 60, 50, "Not charging", ""],         // well below the limit, not charging: no claim
+    [false, 60, 50, "Charging", ""],
+    [true, 60, 79, "Discharging", ""],           // on battery: ordinary discharge, no hint
+    [true, 60, 79, "Not charging", ""],
+    [false, 100, 95, "Not charging", ""],        // no limit
+    [false, null, 79, "Not charging", ""],
+    [false, 60, null, "Not charging", ""],
+  ]
+  for (const [onBattery, limit, capacity, status, want] of cases) {
+    assert.equal(CL.chargeState(onBattery, limit, capacity, status), want, JSON.stringify([onBattery, limit, capacity, status]))
+  }
+})
+test("B3: view wiring and wording keys", () => {
+  const view = (status, live) => CL.viewState(ready({ limit: "60", configured: "60", status }), live)
+  const paused = view("Not charging", { onBattery: false, percentage: 79 })
+  assert.equal(paused.chargeState, "paused")
+  assert.deepEqual(CL.chargeStateKeys(paused), { status: "state.paused", hint: "hint.paused" })
+  assert.deepEqual(CL.chargeStateKeys(view("Discharging", { onBattery: false, percentage: 79 })), { status: "state.draining", hint: "hint.draining" })
+  assert.deepEqual(CL.chargeStateKeys(view("Not charging", { onBattery: false, percentage: 60 })), { status: "state.holding", hint: "" })
+  assert.equal(CL.chargeStateKeys(view("Discharging", { onBattery: true, percentage: 79 })), null)
+})
+test("B3: no string claims the laptop runs from the battery while plugged in", () => {
+  const en = JSON.parse(fs.readFileSync(path.join(ROOT, "i18n/en.json"), "utf8"))
+  assert.ok(!("hint.aboveLimit" in en))
+  assert.ok(!/runs from the battery/i.test(en["hint.paused"]))
+  assert.ok(/not charging/i.test(en["hint.paused"]))
+})
+
+// ---------- B5: the active preset runs nothing ----------
+test("B5: commandFor returns null (no process, no polkit) for the value already in force", () => {
+  const v = CL.viewState(ready({ limit: "60", configured: "60" }), {})
+  assert.equal(CL.commandFor(v, 60, "/p/bin/charge-limit", false), null)
+  assert.equal(CL.canApply(v, 60, false), false)
+  assert.deepEqual(CL.commandFor(v, 80, "/p/bin/charge-limit", false), ["/p/bin/charge-limit", "set", "80"])
+  assert.equal(CL.commandFor(v, 80, "/p/bin/charge-limit", true), null)      // busy
+  assert.equal(CL.commandFor(v, 45, "/p/bin/charge-limit", false), null)     // invalid
+  assert.equal(CL.commandFor(v, "60;id", "/p/bin/charge-limit", false), null)
+})
+test("B5: a matching preset still repairs a mismatch, a disabled limit or a missing/invalid config", () => {
+  const cmd = (over) => CL.commandFor(CL.viewState(ready(Object.assign({ limit: "60", configured: "60" }, over)), {}), 60, "c", false)
+  assert.deepEqual(cmd({ mismatch: "yes", configured: "80" }), ["c", "set", "60"])
+  assert.deepEqual(cmd({ enabled: "no" }), ["c", "set", "60"])
+  assert.deepEqual(cmd({ config: "missing", configured: "" }), ["c", "set", "60"])
+  assert.deepEqual(cmd({ config: "invalid", configured: "" }), ["c", "set", "60"])
+  assert.equal(CL.commandFor(CL.viewState(ready({ installed: "no" }), {}), 60, "c", false), null) // not installed
+  assert.equal(CL.commandFor(CL.viewState(ready({ supported: "no" }), {}), 60, "c", false), null) // unsupported
+})
+test("B5: the section has exactly one command path, through CL.commandFor", () => {
+  const qml = fs.readFileSync(path.join(ROOT, "ChargeLimitSection.qml"), "utf8")
+  const assigns = [...qml.matchAll(/applyProc\.command\s*=\s*([^\n]+)/g)].map((m) => m[1].trim())
+  assert.deepEqual(assigns, ["command"])
+  assert.match(qml, /var command = CL\.commandFor\(view, value, cli, busy\)\s*\n\s*if \(command === null\) return/)
+  assert.equal((qml.match(/applyProc\.running = true/g) || []).length, 1)
+  assert.match(qml, /onClicked: section\.apply\(modelData\.value\)/)          // presets
+  assert.match(qml, /onClicked: section\.apply\(section\.pendingValue\)/)    // Apply
+  assert.doesNotMatch(qml, /command:\s*\[section\.cli, "set"/)
+})
+
 test("persistence: failed or disabled units are never persistent", () => {
   for (const over of [
     { boot: "failed" }, { resume: "failed" }, { boot: "disabled" }, { resume: "disabled" },
@@ -163,7 +254,7 @@ test("every message key used by the model exists in i18n/en.json", () => {
   const en = JSON.parse(fs.readFileSync(path.join(ROOT, "i18n/en.json"), "utf8"))
   const src = fs.readFileSync(path.join(ROOT, "ChargeLimitModel.js"), "utf8") +
               fs.readFileSync(path.join(ROOT, "ChargeLimitSection.qml"), "utf8")
-  const keys = new Set([...src.matchAll(/"((?:apply|warn|saved|service|preset|status|hint)\.[A-Za-z.]+|title|unsupported|setup\.hint|custom|applying|apply|health|persist|saved|service|yes|no)"/g)].map((m) => m[1]))
+  const keys = new Set([...src.matchAll(/"((?:apply|warn|saved|service|preset|status|hint|state|persist)\.[A-Za-z.]+|title|unsupported|setup\.hint|custom|applying|apply|health|persist|saved|service|yes|no)"/g)].map((m) => m[1]))
   for (const k of keys) assert.ok(k in en, "missing i18n key " + k)
   for (const [k, v] of Object.entries(en)) assert.equal(typeof v, "string", k)
 })

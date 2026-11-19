@@ -1,7 +1,5 @@
 {
   "title": "Charge limit",
-  "status.paused": "Draining to limit · at %1%",
-  "hint.aboveLimit": "The battery was charged before the limit was set. The laptop now runs from the battery, even while plugged in, until it drops to %1%, then holds there.",
   "unsupported": "This laptop does not expose a battery charge threshold (charge_control_end_threshold), so a charge limit cannot be set here.",
   "setup.hint": "The charge limit service is not installed. Install it from the plugin folder with: sudo ./system/install.sh",
   "preset.longevity": "Longevity",
@@ -38,5 +36,11 @@
   "warn.configInvalid": "/etc/charge-limit.conf is invalid, so the limit is not applied at boot. Pick a limit to rewrite it.",
   "warn.serviceFailed": "The charge limit service failed. See: journalctl -u charge-limit -u charge-limit-resume",
   "warn.serviceDisabled": "The boot or resume service is disabled, so the limit is not restored after a reboot or sleep.",
-  "warn.mismatch": "The battery reports %1%, but the saved setting is %2%."
+  "warn.mismatch": "The battery reports %1%, but the saved setting is %2%.",
+  "state.paused": "Charging paused · at %1%",
+  "state.draining": "Discharging to limit · at %1%",
+  "state.holding": "Holding at limit · %1%",
+  "hint.paused": "The battery is above the %1% limit, so it is not charging while plugged in. Charging resumes once it is below %1%.",
+  "hint.draining": "The battery is above the %1% limit and is discharging while plugged in, down to %1%.",
+  "persist.mismatch": "Mismatch"
 }

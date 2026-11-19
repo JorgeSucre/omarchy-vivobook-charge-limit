@@ -60,7 +60,20 @@ uses UPower's live percentage. Presets apply at once; the slider only changes a 
 press **Apply**. Each change runs `bin/charge-limit set N` → `pkexec` (Omarchy's polkit dialog) → the
 helper. After it returns, the section re-reads the status and reports the value the **battery actually
 reports**. Cancelled or denied authentication, firmware rounding and write errors each get their own
-message. *Persistent: Yes* only when the config is valid and both units are enabled and not failed.
+message. *Persistent: Yes* only when the config is valid, both units are enabled and not failed, and the
+battery reports the saved value; if it reports something else, it says *Mismatch* and explains.
+Clicking the preset that is already in force does nothing (no helper, no password prompt); with a
+mismatch the same click re-applies it.
+
+Under the charge bar the section names the state the **kernel reports** while plugged in: *Charging
+paused* (above the limit, not charging; what the X1404VA does), *Discharging to limit* (only if the
+kernel actually reports discharging on AC), or *Holding at limit*. It never assumes the firmware
+drains the battery.
+
+The section does not follow changes made elsewhere (e.g. `bin/charge-limit set` in a terminal) while
+it is open: it re-reads the status on the next open, power-source or battery-state change, or Apply.
+Watching files would not help: sysfs attributes send no change notifications, and the config is
+replaced by rename. Reopening the popup shows the current state.
 On a laptop without the threshold the section explains that and shows no controls. Without the backend
 it shows how to install it. The rest of the popup is unchanged.
 

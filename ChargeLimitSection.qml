@@ -67,13 +67,15 @@ Column {
     }
   }
 
+  // Presets and Apply both go through CL.commandFor: a value already in force
+  // (or anything invalid, or a click while busy) runs nothing, so no polkit.
   function apply(value) {
-    var v = CL.validLimit(value)
-    if (v === null) { message = t("apply.invalid").arg(String(value)); messageIsError = true; return }
-    if (busy || !controlsVisible) return
+    if (CL.validLimit(value) === null) { message = t("apply.invalid").arg(String(value)); messageIsError = true; return }
+    var command = CL.commandFor(view, value, cli, busy)
+    if (command === null) return
     message = ""
-    requested = v
-    applyProc.command = [cli, "set", String(v)]
+    requested = CL.validLimit(value)
+    applyProc.command = command
     applyProc.running = true
   }
 
@@ -166,9 +168,10 @@ Column {
     }
   }
 
-  // ---------- Draining to the limit ----------
+  // ---------- Battery vs limit on the charger (from the kernel's status) ----------
   Column {
-    visible: section.controlsVisible && section.view.aboveLimit
+    readonly property var keys: CL.chargeStateKeys(section.view)
+    visible: section.controlsVisible && keys !== null
     width: parent.width
     spacing: Style.space(4)
     PlainText {
@@ -177,14 +180,15 @@ Column {
       font.bold: true
       font.letterSpacing: 1.2
       opacity: 0.75
-      text: section.t("status.paused").arg(section.num(section.view.capacity || 0)).toUpperCase()
+      text: parent.keys ? section.t(parent.keys.status).arg(section.num(section.view.capacity || 0)).toUpperCase() : ""
     }
     PlainText {
+      visible: !!parent.keys && parent.keys.hint !== ""
       width: parent.width
       wrapMode: Text.WordWrap
       opacity: 0.75
       font.pixelSize: Style.font.bodySmall
-      text: section.t("hint.aboveLimit").arg(section.num(section.view.limit || 0))
+      text: parent.keys && parent.keys.hint !== "" ? section.t(parent.keys.hint).arg(section.num(section.view.limit || 0)) : ""
     }
   }
 
@@ -295,7 +299,7 @@ Column {
       width: (parent.width - parent.spacing) / 2
       spacing: Style.spacing.labelGap
       InfoPair { label: section.t("service"); value: section.t(CL.serviceKey(section.view)) }
-      InfoPair { label: section.t("persist"); value: section.view.persistent ? section.t("yes") : section.t("no") }
+      InfoPair { label: section.t("persist"); value: section.t(CL.persistKey(section.view)) }
     }
   }
 

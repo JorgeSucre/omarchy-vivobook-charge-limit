@@ -435,7 +435,8 @@ check "exactly one charge-limit section in the popup" test "$(grep -c 'ChargeLim
 check "no other QML widget files with a bar icon" test "$(grep -l 'BarIconButton' "$REPO"/*.qml | wc -l)" = 1
 check "QML never writes sysfs or runs pkexec/sudo (code, not comments)" \
   eval '! grep -hvE "^[[:space:]]*//" "$REPO"/*.qml | grep -qE "/sys/|pkexec|sudo|charge-limit-helper"'
-check "section only runs the plugin CLI" test "$(grep -cE 'command: \[section\.cli|\[cli, "set"' "$REPO/ChargeLimitSection.qml")" = 2
+check "section only runs the plugin CLI (status + commandFor)" \
+  eval 'grep -q "command: \[section.cli, \"status\"\]" "$REPO/ChargeLimitSection.qml" && grep -q "return \[String(cli), \"set\", String(v)\]" "$REPO/ChargeLimitModel.js"'
 check "section has no polling timer" eval '! grep -q "Timer" "$REPO/ChargeLimitSection.qml"'
 check "power-profile code untouched (setProfile uses omarchy-powerprofiles-set)" \
   grep -q '"omarchy-powerprofiles-set", root.discharging ? "battery" : "ac", profile' "$REPO/Panel.qml"
@@ -454,6 +455,9 @@ if command -v node >/dev/null; then
   touch "$SC_DIR/charge-limit-resume.service.failed"
   check "popup: resume unit failed -> not persistent, warning" test "$(view)" = "ready persistent=false warning=warn.serviceFailed above=false"
   rm "$SC_DIR/charge-limit-resume.service.failed"
+  echo 100 >"$B/charge_control_end_threshold"
+  check "popup: hardware reset vs saved 80 -> not persistent, mismatch warning" test "$(view)" = "ready persistent=false warning=warn.mismatch above=false"
+  echo 80 >"$B/charge_control_end_threshold"
   printf 'LIMIT=abc\n' >"$R/etc/charge-limit.conf"
   check "popup: invalid config" test "$(view)" = "configInvalid persistent=false warning=warn.configInvalid above=false"
   rm "$R/etc/charge-limit.conf"

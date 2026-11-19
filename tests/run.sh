@@ -414,6 +414,64 @@ check "install stages" rc 0 env DESTDIR="$S" "$INSTALL"
 check "staged uninstall leaves no files" rc 0 env DESTDIR="$S" "$S/usr/local/libexec/charge-limit/uninstall.sh"
 check "  ...none" test -z "$(find "$S" -type f)"
 
+echo "battery popup integration"
+check "Panel.qml is the upstream omarchy.power popup + one insertion" "$REPO/tools/build-panel.sh" --check
+check "upstream snapshot matches its checksums" eval '(cd "$REPO/upstream/omarchy.power" && sha256sum --quiet -c SHA256SUMS)'
+if [[ -f /usr/share/omarchy/shell/plugins/panels/power/Panel.qml ]]; then
+  if cmp -s /usr/share/omarchy/shell/plugins/panels/power/Panel.qml "$REPO/upstream/omarchy.power/Panel.qml"; then
+    ok "installed Omarchy Power popup matches the snapshot ($(cat "$REPO/upstream/omarchy.power/OMARCHY_VERSION"))"
+  else
+    no "installed Omarchy Power popup changed since the snapshot: run tools/build-panel.sh --sync and review"
+  fi
+fi
+mf() { python3 -c "import json,sys; m=json.load(open('$REPO/manifest.json')); print($1)"; }
+check "manifest: clone of omarchy.power" test "$(mf "m['omarchy']['clonedFrom']")" = omarchy.power
+check "manifest: only the bar-widget kind" test "$(mf "m['kinds']")" = "['bar-widget']"
+check "manifest: one entry point, Panel.qml" test "$(mf "m['entryPoints']")" = "{'barWidget': 'Panel.qml'}"
+check "no other manifest the plugin loader would pick up" \
+  test "$(find "$REPO" -path "$REPO/.git" -prune -o \( -name manifest.json -o -name '*.manifest.json' \) -print)" = "$REPO/manifest.json"
+check "exactly one bar icon in the popup widget" test "$(grep -c 'BarIconButton {' "$REPO/Panel.qml")" = 1
+check "exactly one charge-limit section in the popup" test "$(grep -c 'ChargeLimitSection {' "$REPO/Panel.qml")" = 1
+check "no other QML widget files with a bar icon" test "$(grep -l 'BarIconButton' "$REPO"/*.qml | wc -l)" = 1
+check "QML never writes sysfs or runs pkexec/sudo (code, not comments)" \
+  eval '! grep -hvE "^[[:space:]]*//" "$REPO"/*.qml | grep -qE "/sys/|pkexec|sudo|charge-limit-helper"'
+check "section only runs the plugin CLI" test "$(grep -cE 'command: \[section\.cli|\[cli, "set"' "$REPO/ChargeLimitSection.qml")" = 2
+check "section has no polling timer" eval '! grep -q "Timer" "$REPO/ChargeLimitSection.qml"'
+check "power-profile code untouched (setProfile uses omarchy-powerprofiles-set)" \
+  grep -q '"omarchy-powerprofiles-set", root.discharging ? "battery" : "ac", profile' "$REPO/Panel.qml"
+if command -v node >/dev/null; then
+  check "node model tests (tests/model.test.js)" rc 0 node --test "$REPO/tests/model.test.js"
+  # Contract: real CLI output in each state -> what the popup shows.
+  view() { C status | node "$REPO/tests/contract.js" "${1:-72}"; }
+  fresh
+  check "popup: not installed -> setup" test "$(view | cut -d' ' -f1)" = setup
+  I >/dev/null 2>&1
+  check "popup: installed -> ready, persistent" test "$(view)" = "ready persistent=true warning=- above=false"
+  echo "Not charging" >"$B/status"
+  check "popup: 93% on AC with an 80% limit, not charging -> draining message" test "$(view 93)" = "ready persistent=true warning=- above=true"
+  echo Charging >"$B/status"
+  check "popup: still charging -> no draining message" test "$(view 93)" = "ready persistent=true warning=- above=false"
+  touch "$SC_DIR/charge-limit-resume.service.failed"
+  check "popup: resume unit failed -> not persistent, warning" test "$(view)" = "ready persistent=false warning=warn.serviceFailed above=false"
+  rm "$SC_DIR/charge-limit-resume.service.failed"
+  printf 'LIMIT=abc\n' >"$R/etc/charge-limit.conf"
+  check "popup: invalid config" test "$(view)" = "configInvalid persistent=false warning=warn.configInvalid above=false"
+  rm "$R/etc/charge-limit.conf"
+  check "popup: missing config -> not persistent" test "$(view | cut -d' ' -f1-2)" = "ready persistent=false"
+  fresh; rm "$B/charge_control_end_threshold"
+  check "popup: unsupported hardware" test "$(view | cut -d' ' -f1-2)" = "unsupported persistent=false"
+  fresh; rm -r "$R/sys/class/power_supply"/*
+  check "popup: no battery -> section hidden" test "$(view | cut -d' ' -f1)" = hidden
+  fresh; I >/dev/null 2>&1
+  printf '#!/bin/bash\nexit 126\n' >"$WORK/pk-cancel"; chmod +x "$WORK/pk-cancel"
+  check "apply with cancelled polkit -> 126, nothing changed" \
+    rc 126 env CHARGE_LIMIT_TEST_ROOT="$R" CHARGE_LIMIT_TEST_PKEXEC="$WORK/pk-cancel" CHARGE_LIMIT_TEST_SYSTEMCTL="$MOCK_SC" "$CLI" set 60
+  check "  ...threshold still 80" test "$(thr)" = 80
+  check "apply 60 through the CLI -> 0, read-back 60" eval 'C set 60 >/dev/null && test "$(field limit)" = 60'
+else
+  echo "  skip node tests (node not installed)"
+fi
+
 echo "static checks"
 check "unit ExecStart uses the fixed helper path with --wait" \
   grep -qx 'ExecStart=/usr/local/libexec/charge-limit/charge-limit-helper apply --wait' "$REPO/system/charge-limit.service"
@@ -421,7 +479,7 @@ check "polkit exec.path matches the helper path" \
   grep -q '>/usr/local/libexec/charge-limit/charge-limit-helper<' "$REPO/system/org.omarchy.charge-limit.policy"
 check "polkit default requires admin auth" grep -q '<allow_active>auth_admin_keep</allow_active>' "$REPO/system/org.omarchy.charge-limit.policy"
 check "units do not set ProtectKernelTunables" eval '! grep -q "^ProtectKernelTunables" "$REPO"/system/*.service'
-for f in bin/charge-limit system/charge-limit-helper system/install.sh system/uninstall.sh tests/run.sh; do
+for f in bin/charge-limit system/charge-limit-helper system/install.sh system/uninstall.sh tests/run.sh tools/build-panel.sh; do
   check "bash -n $f" bash -n "$REPO/$f"
 done
 check "manifest and i18n are valid JSON" eval 'python3 -m json.tool "$REPO/manifest.json" >/dev/null && python3 -m json.tool "$REPO/i18n/en.json" >/dev/null'

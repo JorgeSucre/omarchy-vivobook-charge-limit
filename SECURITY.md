@@ -18,9 +18,12 @@
   Default: an admin password, remembered briefly (`auth_admin_keep`), for active local sessions only.
   The rule `50-charge-limit.rules`, installed only with `install.sh --passwordless`, makes it passwordless for
   `wheel` users in an active local session. The panel's Install button never installs it.
-- **Setup** (`Install charge limit`) runs `pkexec /bin/bash <plugin>/system/install.sh`, which asks for an admin password
-  through polkit's generic action. That script lives in your plugin folder, so anyone who can write to it can change
-  what setup runs as root. Read it before you install, or run `sudo ./system/install.sh` from a checkout you trust.
+- **The battery popup** (QML, as your user) only runs `bin/charge-limit status` and `bin/charge-limit set <50-100>`.
+  It never writes sysfs, never calls pkexec itself and has no install button. The value is validated in QML, in the
+  CLI and again in the helper.
+- **`bin/charge-limit setup`** (CLI only) runs `pkexec /bin/bash <plugin>/system/install.sh` with an admin password.
+  That script lives in your plugin folder, so anyone who can write to it can change what setup runs as root.
+  Prefer `sudo ./system/install.sh` from a checkout you trust.
 - **systemd units** run only `charge-limit-helper apply --wait` (bounded to 30 s), hardened as listed in the README
   (`systemd-analyze security` 3.8). The installer refuses to proceed if another tool writes the threshold, and
   rolls back every file and unit change if a step fails; it never touches the threshold on failure.

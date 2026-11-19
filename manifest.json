@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "assem.charge-limit",
-  "name": "Charge Limit",
-  "version": "2.0.0",
+  "name": "Power with Charge Limit",
+  "version": "3.0.0",
   "author": "Jorge Luis Borrayo De Anda (fork of Assem130/omarchy-charge-limit)",
   "license": "MIT",
-  "description": "Cap battery charging on ASUS laptops through the kernel charge threshold (60/80/100% or custom) to preserve battery health.",
+  "description": "Omarchy's own battery popup (omarchy.power) with a native ASUS battery charge-limit section. Replaces the built-in Power widget in place; disabling it restores the original.",
   "kinds": [
     "bar-widget"
   ],
@@ -13,19 +13,12 @@
     "barWidget": "Panel.qml"
   },
   "barWidget": {
-    "displayName": "Charge Limit",
-    "description": "Shows the active battery charge limit; click to change it.",
+    "displayName": "Power with Charge Limit",
+    "description": "Battery, power profile, system stats and the battery charge limit",
     "category": "System",
-    "allowMultiple": false,
-    "defaultSection": "right",
-    "schema": [
-      {
-        "key": "showLimit",
-        "type": "boolean",
-        "label": "Show limit next to the icon",
-        "description": "Display the active limit (e.g. 80) beside the icon while it is below 100%.",
-        "defaultValue": true
-      }
-    ]
+    "allowMultiple": false
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.power"
   }
 }

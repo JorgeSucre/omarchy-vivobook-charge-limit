@@ -24,8 +24,13 @@
   is recorded in `/var/lib/vivobook-charge-limit/install-state` (sha256, mode and owner of every file); uninstall and
   upgrade act only on files that still match it. Every change is journaled and synced to
   `/var/lib/vivobook-charge-limit/txn` before it is made, so a failed, signalled or killed run is undone (or, if it
-  had committed, finished) by the next run. They never run `systemctl enable/disable/mask/unmask`. See the README,
-  "Install safety".
+  had committed, finished) by the next run. They never run `systemctl enable/disable/mask/unmask`. They refuse if any
+  parent directory of an installed path is not root-owned or is group/world-writable (whoever could write there
+  could replace the root helper), and they use or delete `/var/lib/vivobook-charge-limit` (and its `.new`/`.old`
+  names) only if its `owner` id, record, journal, entries, modes and owner all match; never because it is empty.
+  See the README, "Install safety".
+- **Uninstall** resets the threshold to 100% (not to the value from before installation) unless `--keep-limit`, and
+  never reinstalls a backend that `--migrate` replaced.
 - **Migration from earlier releases** (v1.0.0 and the `assem.charge-limit` backend, which used `charge-limit.service`,
   `/usr/local/libexec/charge-limit/`, `/etc/charge-limit.conf` and the polkit action `org.omarchy.charge-limit.set`
   or a v1.0.0 policy bound to the old helper): only with `--migrate`, and only if every old file matches a released

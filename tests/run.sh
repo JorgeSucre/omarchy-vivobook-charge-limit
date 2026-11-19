@@ -15,6 +15,7 @@ WORK=$(mktemp -d)
 trap 'chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/tmp"
 export TMPDIR=$WORK/tmp
+export CHARGE_LIMIT_TEST_ID=6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d   # fixed state-directory id (test mode only)
 
 pass=0 fail=0
 ok() { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
@@ -443,8 +444,51 @@ fresh; mkdir -p "$R/etc/polkit-1/rules.d"; echo '// other' >"$R/etc/polkit-1/rul
 refused "S8b foreign polkit rule at our path" --passwordless
 fresh; mkdir -p "$R/var/lib/vivobook-charge-limit"; echo x >"$R/var/lib/vivobook-charge-limit/notes"
 refused "S9 non-empty state directory without an install record"
-fresh; mkdir -p "$R/var/lib/vivobook-charge-limit"
-check "an empty state directory is accepted" rc 0 I
+echo "install: state directory and its .new/.old must be provably ours"
+SD=$R/var/lib/vivobook-charge-limit SN=$R/var/lib/.vivobook-charge-limit.new SO=$R/var/lib/.vivobook-charge-limit.old
+ID1=0f6c1e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b
+owner_file() { printf 'vivobook-charge-limit state directory %s' "${2:-$ID1}" >"$1/owner"; chmod 644 "$1/owner"; }
+# What begin_txn leaves when killed after writing the owner file / journal.
+our_new() { mkdir -m 755 "$SN"; owner_file "$SN"; [[ ${1:-} == journal ]] || return 0
+  mkdir -m 700 "$SN/txn" "$SN/txn/b"; printf 'statedir\t%s\n' "$ID1" >"$SN/txn/journal"; }
+fresh; mkdir -p "$SD"
+refused "S9b empty state directory (emptiness is not proof)"
+fresh; mkdir -p "$SD"; owner_file "$SD"
+refused "S9c state directory with a valid-looking owner file but no record or journal"
+fresh; mkdir -p "$SD"; owner_file "$SD"; printf 'format\t1\nid\t%s\n' 11111111-2222-4333-8444-555555555555 >"$SD/install-state"
+refused "S9d state directory whose record names another id"
+fresh; mkdir -p "$SD"; owner_file "$SD"; chmod 664 "$SD/owner"
+refused "S9e owner file with the wrong mode"
+fresh; mkdir -p "$R/var/lib/elsewhere"; ln -s elsewhere "$SD"
+refused "S9f state directory is a symlink"
+fresh; mkdir -p "$SN"
+refused "S10 empty .new"
+fresh; our_new; echo x >"$SN/extra"
+refused "S10b .new with an extra file"
+fresh; our_new journal; printf 'statedir\t%s\n' 11111111-2222-4333-8444-555555555555 >"$SN/txn/journal"
+refused "S10c .new whose journal names another id"
+fresh; our_new; ln -sf /etc/passwd "$SN/owner"
+refused "S10d .new whose owner file is a symlink"
+fresh; mkdir -p "$SO"
+refused "S11 empty .old"
+fresh; mkdir -p "$SO"; owner_file "$SO"; echo keep >"$SO/data"
+refused "S11b .old with a file we never put there"
+check "  ...that file is still there" grep -qx keep "$SO/data"
+fresh; base=$(snap); our_new
+check "our own .new leftover (owner file only) is cleaned up, then install proceeds" rc 0 I
+check "  ...gone" test ! -e "$SN"
+fresh; our_new journal
+check "our own .new leftover (owner + journal) is cleaned up, then install proceeds" eval 'I >/dev/null 2>&1 && test ! -e "$SN"'
+fresh; mkdir -m 755 "$SO"; owner_file "$SO"; mkdir -m 700 "$SO/txn"
+check "our own .old leftover is cleaned up, then install proceeds" eval 'I >/dev/null 2>&1 && test ! -e "$SO"'
+fresh; I >/dev/null 2>&1
+check "the record and the owner file carry the same id" \
+  eval 'id=$(sed -n "s/^id\t//p" "$STATE"); [[ -n $id ]] && test "$(cat "$SD/owner")" = "vivobook-charge-limit state directory $id"'
+sed -i "s/^id\t.*/id\t11111111-2222-4333-8444-555555555555/" "$STATE"; before=$(snap)
+check "upgrade refuses when the record's id does not match the owner file (3)" rc 3 I
+check "  ...tree identical" test "$(snap)" = "$before"
+check "uninstall refuses too (3)" rc 3 U
+check "  ...tree identical" test "$(snap)" = "$before"
 fresh; printf '%s\nENABLED=no\nLIMIT=65\n' "$NEWHDR" >"$R/etc/vivobook-charge-limit.conf"
 check "S6b our own config (left by --keep-config) is adopted" rc 0 I
 check "  ...its values are kept" conf_is "ENABLED=no LIMIT=65 "
@@ -836,7 +880,7 @@ check "manifest id matches the README and setup hint" eval \
   'id=$(python3 -c "import json; print(json.load(open(\"$REPO/manifest.json\"))[\"id\"])"); test "$id" = io.github.jorgesucre.vivobook-charge-limit && grep -qF "plugins/$id/system/install.sh" "$REPO/i18n/en.json" && grep -qF "omarchy plugin enable $id" "$REPO/README.md"'
 check "polkit default requires admin auth" grep -q '<allow_active>auth_admin_keep</allow_active>' "$REPO/system/io.github.jorgesucre.vivobook-charge-limit.policy"
 check "units do not set ProtectKernelTunables" eval '! grep -q "^ProtectKernelTunables" "$REPO"/system/*.service'
-for f in bin/charge-limit system/vivobook-charge-limit-helper system/install.sh system/uninstall.sh tests/run.sh tools/build-panel.sh tools/legacy-hashes.sh; do
+for f in bin/charge-limit system/vivobook-charge-limit-helper system/install.sh system/uninstall.sh tests/run.sh tests/root-run.sh tests/root-tests.sh tools/build-panel.sh tools/legacy-hashes.sh; do
   check "bash -n $f" bash -n "$REPO/$f"
 done
 check "manifest and i18n are valid JSON" eval 'python3 -m json.tool "$REPO/manifest.json" >/dev/null && python3 -m json.tool "$REPO/i18n/en.json" >/dev/null'
@@ -855,6 +899,15 @@ if command -v systemd-analyze >/dev/null; then
   done
 else
   echo "  skip systemd-analyze (not installed)"
+fi
+
+echo "root tests (uid 0 in an isolated user namespace + chroot; real chown/chmod; tests/root-run.sh)"
+out=$("$REPO/tests/root-run.sh" 2>&1); r=$?
+if grep -q "skip root tests" <<<"$out"; then
+  echo "$out"
+else
+  grep -E "FAIL" <<<"$out" | sed 's/^/  /'
+  check "$(tail -n 1 <<<"$out" | sed 's/^root: //')" test "$r" = 0
 fi
 
 echo

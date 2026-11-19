@@ -170,7 +170,7 @@ step() {
 
 # ---------- Install state (ownership record) ----------
 declare -A S_FILE=() S_LINK=()
-S_DIRS=() S_CONF="" S_MIGRATED=()
+S_DIRS=() S_CONF="" S_MIGRATED=() S_ID=""
 read_state() {  # 0 read, 1 none, 2 unusable
   local f=$ROOT$STATE kind a b c d e
   exists "$f" || return 1
@@ -183,6 +183,7 @@ read_state() {  # 0 read, 1 none, 2 unusable
     case $kind in
       format) [[ $a == 1 ]] || { warn "$STATE has an unknown format"; return 2; } ;;
       version) ;;
+      id) S_ID=$a ;;
       file) S_FILE[$a]="$b $c $d $e" ;;
       link) S_LINK[$a]=$b ;;
       dir) S_DIRS+=("$a") ;;
@@ -232,24 +233,117 @@ jw() {  # append one tab-separated record, durably, before the change it describ
   durable
   checkpoint
 }
-# The state directory, when we create it, appears atomically with a journal
-# that already says so: it is built under a temporary name and renamed.
+# ---------- State directory identity ----------
+# Every directory this installer makes under /var/lib (the state directory and,
+# while it is being created or deleted, .new and .old) holds a file "owner"
+# with a random id. The id is repeated in the install record and the journal.
+# A directory is treated as ours only if it has exactly the expected entries,
+# modes and owner, no symlinks, and every id in it agrees. Anything else is
+# refused and left alone, even if it is empty.
 STAGING=/var/lib/.$NAME.new
 TRASH=/var/lib/.$NAME.old
+ID=""
+owner_text() { printf '%s state directory %s' "$NAME" "$1"; }
+new_id() {
+  local u
+  # Test hook: a fixed id, so separate test installs can be compared byte for byte.
+  if [[ $MODE == test && ${CHARGE_LIMIT_TEST_ID:-} =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    echo "$CHARGE_LIMIT_TEST_ID"; return 0
+  fi
+  u=$(cat /proc/sys/kernel/random/uuid 2>/dev/null) || u=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n' \
+    | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12})$/\1-\2-\3-\4-\5/')
+  [[ $u =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] && echo "$u"
+}
+# state_dir_id <path> <statedir|staging|trash>: prints the id, or fails.
+state_dir_id() {
+  local d=$ROOT$1 kind=$2 e id line refs=0
+  [[ -d $d && ! -L $d && $(meta "$d") == "755 $UIDGID" ]] || return 1
+  e=$d/owner
+  [[ -f $e && ! -L $e && $(meta "$e") == "644 $UIDGID" ]] && (($(stat -c %s "$e") < 120)) || return 1
+  line=$(cat -- "$e") || return 1
+  [[ $line =~ ^$NAME\ state\ directory\ ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$ ]] || return 1
+  id=${BASH_REMATCH[1]}
+  [[ $line == "$(owner_text "$id")" && $(stat -c %s "$e") == ${#line} ]] || return 1
+  for e in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+    exists "$e" || continue
+    case ${e##*/} in
+      owner) ;;
+      install-state | install-state.new)
+        [[ $kind != staging && -f $e && ! -L $e && $(meta "$e") == "644 $UIDGID" ]] || return 1 ;;
+      txn) [[ -d $e && ! -L $e && $(meta "$e") == "700 $UIDGID" ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+  done
+  for e in "$d"/txn/* "$d"/txn/.[!.]* "$d"/txn/..?*; do
+    exists "$e" || continue
+    case ${e##*/} in
+      journal | conf) [[ -f $e && ! -L $e && $(stat -c '%u %g' "$e") == "$UIDGID" ]] || return 1 ;;
+      b) [[ -d $e && ! -L $e && $(meta "$e") == "700 $UIDGID" ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+  done
+  [[ $kind == staging && -e $d/txn/b ]] && [[ -n $(ls -A -- "$d/txn/b") ]] && return 1
+  if [[ -f $d/install-state ]]; then
+    grep -qx "id	$id" "$d/install-state" || return 1
+    refs=$((refs + 1))
+  fi
+  if [[ -f $d/txn/journal ]]; then
+    while IFS=$'\t' read -r e line kind_or_id; do
+      case $e in
+        statedir) [[ $line == "$id" ]] || return 1; refs=$((refs + 1)) ;;
+        begin) [[ $kind_or_id == "$id" ]] || return 1; refs=$((refs + 1)) ;;
+      esac
+    done <"$d/txn/journal"
+    if [[ $kind == staging && -s $d/txn/journal ]]; then
+      [[ $(cat "$d/txn/journal") == "statedir	$id" ]] || return 1
+    fi
+  fi
+  # The live state directory must be referenced by its record or journal.
+  [[ $kind == statedir && $refs == 0 ]] && return 1
+  echo "$id"
+}
+# Delete a directory identified above, journal last and the owner file at the
+# very end, so a run killed part-way leaves something still identifiable.
+dispose_dir() {
+  local d=$ROOT$1
+  rm -rf -- "$d/txn/b" "$d/txn/conf"
+  checkpoint
+  rm -f -- "$d/install-state.new" "$d/install-state" "$d/txn/journal"
+  checkpoint
+  rmdir -- "$d/txn" 2>/dev/null
+  checkpoint
+  rm -f -- "$d/owner" && rmdir -- "$d"
+  sync -f "$ROOT/var/lib" 2>/dev/null || sync
+}
+refuse_dir() {
+  refuse "$1 exists, but it cannot be identified as made by this installer (its owner file, ids, entries, modes or owner do not match). Nothing will be adopted or deleted. Check it, and remove it yourself if it is not needed:" "$1"
+}
+
+# The state directory, when we create it, appears atomically with its owner
+# file and a journal that says so: it is built as .new, then renamed.
 begin_txn() {
   local s=$ROOT$STAGING
   if ! [[ -d $ROOT$STATEDIR ]]; then
     exists "$s" && { warn "unexpected $STAGING"; return 1; }
-    install -d "${OWN[@]}" -m 0755 "$s" && install -d "${OWN[@]}" -m 0700 "$s/txn" "$s/txn/b" \
-      && printf 'statedir\n' >"$s/txn/journal" && sync -f "$s" && mv -T -- "$s" "$ROOT$STATEDIR" || { rm -rf -- "$s"; return 1; }
+    ID=$(new_id) || { warn "cannot generate an id"; return 1; }
+    install -d "${OWN[@]}" -m 0755 "$s" || return 1
+    if ! { owner_text "$ID" >"$s/owner" && chmod 0644 "$s/owner" && sync -f "$s"; }; then
+      rm -rf -- "$s"; return 1
+    fi
+    checkpoint
+    install -d "${OWN[@]}" -m 0700 "$s/txn" "$s/txn/b" && printf 'statedir\t%s\n' "$ID" >"$s/txn/journal" \
+      && sync -f "$s" || return 1
+    checkpoint
+    mv -T -- "$s" "$ROOT$STATEDIR" || return 1
   else
+    [[ -n $ID ]] || { warn "$STATEDIR was not verified"; return 1; }
     install -d "${OWN[@]}" -m 0700 "$ROOT$TXN" "$ROOT$TXN/b" || return 1
     : >"$ROOT$TXN/journal" || return 1
   fi
   J=$ROOT$TXN/journal
   IN_TXN=yes
   durable
-  jw begin "$1" || return 1
+  jw begin "$1" "$ID" || return 1
 }
 backup_record() {  # kind path: copy the current file aside, then journal it
   local b=$ROOT$TXN/b/$NB
@@ -336,14 +430,12 @@ replay_rollback() {
 }
 finish_txn() {  # how: install | uninstall | rollback
   local made=no
-  [[ -f $J ]] && grep -qx statedir "$J" && made=yes
-  if [[ $1 == uninstall || ($1 == rollback && $made == yes) ]] \
-     && [[ -z $(find "$ROOT$STATEDIR" -mindepth 1 -maxdepth 1 ! -name txn ! -name install-state.new -print -quit) ]]; then
+  [[ -f $J ]] && grep -q '^statedir' "$J" && made=yes
+  if [[ $1 == uninstall || ($1 == rollback && $made == yes) ]] && state_dir_id "$STATEDIR" trash >/dev/null; then
     # The whole state directory goes: one atomic rename, then delete.
-    rm -rf -- "$ROOT$TRASH"
-    mv -T -- "$ROOT$STATEDIR" "$ROOT$TRASH" && durable
+    mv -T -- "$ROOT$STATEDIR" "$ROOT$TRASH" && sync -f "$ROOT/var/lib" 2>/dev/null
     checkpoint
-    rm -rf -- "$ROOT$TRASH"
+    dispose_dir "$TRASH"
   else
     # The journal goes last, so a run killed here leaves nothing to replay.
     rm -rf -- "$ROOT$TXN/b" "$ROOT$TXN/conf"
@@ -351,8 +443,8 @@ finish_txn() {  # how: install | uninstall | rollback
     rm -f -- "$J"
     checkpoint
     rmdir -- "$ROOT$TXN" 2>/dev/null
+    durable
   fi
-  durable
   IN_TXN=no
   return 0
 }
@@ -373,28 +465,24 @@ abort() {  # roll back the transaction in progress
 trap '[[ $IN_TXN == yes ]] && abort; exit 1' INT TERM HUP
 
 # Finish (journal says commit) or undo (no commit) an interrupted transaction.
+# Also verifies the state directory and sets ID; refuses (exit 3) if it, or a
+# leftover .new/.old, cannot be identified as ours.
 recover() {
   [[ $MODE == stage ]] && return 0
-  # Killed before the rename in begin_txn: nothing else was changed yet.
-  # Removed only if it holds nothing but what begin_txn puts there.
-  local sj
-  sj=$(cat "$ROOT$STAGING/txn/journal" 2>/dev/null)
-  if [[ -d $ROOT$STAGING && ! -L $ROOT$STAGING && ( -z $sj || $sj == statedir ) ]] \
-     && [[ -z $(find "$ROOT$STAGING" -mindepth 1 ! -path "$ROOT$STAGING/txn" ! -path "$ROOT$STAGING/txn/b" ! -path "$ROOT$STAGING/txn/journal" -print -quit) ]]; then
-    rm -rf -- "$ROOT$STAGING"
+  if exists "$ROOT$STAGING"; then
+    state_dir_id "$STAGING" staging >/dev/null || refuse_dir "$STAGING"
+    dispose_dir "$STAGING"   # killed before the rename: nothing else was changed
   fi
-  # Killed while deleting a state directory that was already renamed away.
-  if [[ -d $ROOT$TRASH && ! -L $ROOT$TRASH ]]; then
-    if [[ -z $(find "$ROOT$TRASH" -mindepth 1 -maxdepth 1 ! -name txn ! -name 'install-state*' -print -quit) ]]; then
-      rm -rf -- "$ROOT$TRASH"
-    else
-      warn "$TRASH holds files this installer did not put there; left in place."
-    fi
+  if exists "$ROOT$TRASH"; then
+    state_dir_id "$TRASH" trash >/dev/null || refuse_dir "$TRASH"
+    dispose_dir "$TRASH"     # killed while deleting it
   fi
+  exists "$ROOT$STATEDIR" || return 0
+  ID=$(state_dir_id "$STATEDIR" statedir) || refuse_dir "$STATEDIR"
   [[ -d $ROOT$TXN ]] || return 0
   J=$ROOT$TXN/journal
   local op=""
-  [[ -f $J ]] && op=$(sed -n 's/^begin\t//p' "$J" | head -n 1)
+  [[ -f $J ]] && op=$(sed -n 's/^begin\t\([a-z]*\).*/\1/p' "$J" | head -n 1)
   if [[ -f $J ]] && grep -qx commit "$J"; then
     if [[ $op == uninstall ]]; then
       rm -f -- "$ROOT$STATE" "$ROOT$STATE.new"
@@ -459,9 +547,12 @@ check_names() {
       else conflict "drop-in directory $d/$pre exists"; fi
     done
   done
-  # Our other paths.
+  # Our other paths. The libexec directory holds the root helper that polkit
+  # runs, so it must be one we created, root-owned and not writable by others.
   if exists "$ROOT$LIBEXEC"; then
     [[ -d $ROOT$LIBEXEC && ! -L $ROOT$LIBEXEC ]] || conflict "$LIBEXEC exists and is not a directory"
+    if [[ " ${S_DIRS[*]} " != *" $LIBEXEC "* ]]; then conflict "$LIBEXEC already exists"
+    elif [[ $(meta "$ROOT$LIBEXEC") != "755 $UIDGID" ]]; then conflict "$LIBEXEC changed owner or mode since installation"; fi
     for p in "$ROOT$LIBEXEC"/* "$ROOT$LIBEXEC"/.[!.]*; do
       exists "$p" || continue
       owned_file "${p#"$ROOT"}" || conflict "${p#"$ROOT"} already exists"
@@ -474,10 +565,31 @@ check_names() {
   if exists "$ROOT$CONF" && [[ -z $S_CONF ]] && ! conf_identity "$CONF" "$CONF_HEADER"; then
     conflict "$CONF already exists and was not written by this plugin"
   fi
-  if [[ $upgrade == no ]] && exists "$ROOT$STATEDIR"; then
-    [[ -d $ROOT$STATEDIR && ! -L $ROOT$STATEDIR && -z $(ls -A -- "$ROOT$STATEDIR") ]] \
-      || conflict "$STATEDIR already exists"
-  fi
+  [[ $upgrade == no ]] && exists "$ROOT$STATEDIR" && conflict "$STATEDIR already exists"
+  for p in "$STAGING" "$TRASH"; do exists "$ROOT$p" && conflict "$p already exists"; done
+}
+
+# Whoever can write to a parent directory can rename our files away and put
+# others in their place (for the helper: code that polkit runs as root). So
+# every existing ancestor of every installed path must be root-owned and not
+# writable by group or others.
+check_parents() {
+  [[ $MODE == system ]] || return 0
+  local p d seen=" "
+  for p in "$LIBEXEC/x" "$SYSD/x" "$POLICY" "$RULE" "$CONF" "$STATEDIR/x"; do
+    d=$(dirname "$p")
+    while :; do
+      if [[ $seen != *" $d "* ]] && exists "$d"; then
+        seen+="$d "
+        local o m
+        o=$(stat -L -c %u -- "$d") m=$(stat -L -c %a -- "$d")
+        [[ $o == 0 ]] && ! (( 8#$m & 8#022 )) \
+          || conflict "$d is owned by uid $o with mode $m: users other than root could replace what is installed below it"
+      fi
+      [[ $d == / ]] && break
+      d=$(dirname "$d")
+    done
+  done
 }
 
 # Other tools that write the threshold (H2). Our own files are skipped by
@@ -615,7 +727,7 @@ stage_uninstall() {
 write_state() {
   local e src dest mode l d
   {
-    printf 'format\t1\nversion\t%s\n' "$VERSION"
+    printf 'format\t1\nversion\t%s\nid\t%s\n' "$VERSION" "$ID"
     for e in "${FILES[@]}"; do
       IFS='|' read -r src dest mode <<<"$e"
       printf 'file\t%s\t%s\t%s\n' "$dest" "$(sha "$ROOT$dest")" "$(meta "$ROOT$dest" | tr ' ' '\t')"
@@ -661,6 +773,7 @@ do_install() {
 
   CONFLICTS=()
   check_names "$upgrade"
+  check_parents
   ((${#CONFLICTS[@]})) && refuse "These belong to something else, so the plugin will not install over them:" "${CONFLICTS[@]}"
   check_tools
   if ((${#CONFLICTS[@]})); then
@@ -674,7 +787,7 @@ do_install() {
   ((${#NOTES[@]})) && { warn "Note:"; printf '  - %s\n' "${NOTES[@]}" >&2; }
 
   say "Installing $NAME $VERSION ($MODE):"
-  begin_txn install || abort
+  begin_txn install || { [[ $IN_TXN == yes ]] && abort; warn "Could not start the transaction; nothing was changed."; exit 1; }
   if [[ $LEG_FOUND == yes ]]; then
     step migrate || abort
     for l in "${LEG_LINKS[@]}"; do op_remove "$l" || abort; done
@@ -776,7 +889,7 @@ do_uninstall() {
   AFTER_ROLLBACK=reapply
 
   say "Removing $NAME:"
-  begin_txn uninstall || abort
+  begin_txn uninstall || { [[ $IN_TXN == yes ]] && abort; warn "Could not start the transaction; nothing was changed."; exit 1; }
   step links || abort
   for p in "${remove_links[@]}"; do op_remove "$p" || abort; done
   step files || abort

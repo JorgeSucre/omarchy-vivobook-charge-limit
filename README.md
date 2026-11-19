@@ -192,13 +192,22 @@ sudo /usr/local/libexec/vivobook-charge-limit/uninstall.sh   # remove the backen
 ```
 
 Disabling the plugin only changes the bar; the backend keeps applying the limit until you uninstall it.
-Uninstall writes 100% back and removes exactly what the install record lists, if it is unchanged: the
+
+**Uninstall resets the charge threshold to 100%** (normal, full charging), whatever it was before you
+installed the plugin. It does not remember or restore an earlier value. Pass `--keep-limit` to leave
+the threshold as it is; it then stays until the next reboot or until something else changes it.
+
+**Uninstalling 1.1.0 does not bring back an earlier backend.** If you installed 1.1.0 with
+`--migrate`, the backend of v1.0.0 (or of `assem.charge-limit`) was removed in that step, and
+`uninstall.sh` will not reinstall it. To go back, reinstall that release yourself after uninstalling.
+Your old setting lives on only in `/etc/vivobook-charge-limit.conf` (kept with `--keep-config`).
+
+Uninstall removes exactly what the install record lists, if it is unchanged: the
 units and their enablement links, the helper, the polkit files, the config (unless `--keep-config`) and
 the directories the installer created. A file changed after installation (edited, re-permissioned,
 replaced by a mask) stops the uninstall with nothing changed, unless you pass `--keep-modified`, which
 leaves those files in place and lists them. Drop-ins you added for the units are never touched.
-Uninstall does not bring back the backend of an earlier release it migrated from. Nothing is stored
-in the BIOS by this plugin.
+Nothing is stored in the BIOS by this plugin.
 
 ## Install safety
 
@@ -212,7 +221,10 @@ stops (exit 3, nothing changed) if it finds any of these that it did not install
   names, in any directory systemd loads units from;
 - a drop-in directory for those units, including prefix drop-ins such as `vivobook-.service.d`;
 - an enablement link (`*.wants/`, `*.requires/`, `*.upholds/`) with one of the unit names;
-- anything at the libexec, config, polkit or state paths;
+- anything at the libexec, config, polkit or state paths, including an empty directory;
+- a parent directory of any installed path (such as `/usr/local/libexec` or `/etc/systemd/system`)
+  that is not root-owned or is writable by group or others: whoever can write there could swap the
+  helper that polkit runs as root;
 - another tool that sets the threshold (asusd/asusctl, TLP thresholds, UPower's charge threshold,
   other units, tmpfiles or udev rules that write it). Only this check can be skipped, with
   `--ignore-conflicts`; it never allows overwriting a file.
@@ -224,6 +236,13 @@ that systemd reports both units as enabled before it commits.
 **Ownership record.** `/var/lib/vivobook-charge-limit/install-state` lists every file (with sha256,
 mode and owner), link and directory the installer created. An upgrade replaces only files that still
 match the record, and refuses if one was changed (restore it, or uninstall with `--keep-modified`).
+
+**The state directory must be provably the installer's own.** `/var/lib/vivobook-charge-limit`, and
+the `.vivobook-charge-limit.new` / `.old` names it uses while it is created or deleted, each carry an
+`owner` file with a random id that the install record and the journal repeat. A directory is used or
+removed only if that id matches everywhere and its entries, modes and owner (root) are exactly what
+the installer makes. Anything else, including an empty directory, stops the install, upgrade and
+uninstall with nothing adopted or deleted.
 
 **Transactions and recovery.** Each install, upgrade, migration and uninstall writes a journal and
 backups to `/var/lib/vivobook-charge-limit/txn`. Every step is journaled and synced before it is
@@ -263,6 +282,14 @@ Offline, as a normal user, in a temporary fake root: fake sysfs, a fake firmware
 `/etc` or systemd. It covers every conflict above, failures at every installer step, SIGTERM, a
 SIGKILL at every checkpoint of install, upgrade, migration, uninstall and recovery itself, and checks
 that refused or rolled-back runs leave the tree identical byte for byte.
+
+`tests/root-run.sh` (also run by `tests/run.sh`) repeats the ownership checks as uid 0 with the
+installer in its real mode: real `chown`/`chmod`, owner, group and mode changes, files replaced by
+symlinks and back, pre-existing state directories, other users' files at our paths, unsafe parent
+directories, rollback restoring owners, and migration. It runs inside a user namespace (uid 0 there
+is your user; other owners come from your `/etc/subuid` range) and a chroot with empty `/etc`,
+`/var/lib`, `/usr/local` and polkit directories, so the host is never written. It needs `unshare`,
+`newuidmap` and a subuid range, and skips itself otherwise.
 
 ```bash
 tools/legacy-hashes.sh --check   # system/legacy.sha256 still matches the git history

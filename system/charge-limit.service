@@ -1,0 +1,18 @@
+[Unit]
+Description=Apply the battery charge limit from /etc/charge-limit.conf
+Documentation=file:///etc/charge-limit.conf
+After=sysinit.target
+ConditionPathExists=/etc/charge-limit.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/charge-limit/charge-limit-helper apply
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=none
+
+[Install]
+WantedBy=multi-user.target

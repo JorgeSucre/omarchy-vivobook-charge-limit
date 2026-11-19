@@ -1,12 +1,16 @@
 #!/bin/bash
 # Battery charge limit helper for the assem.charge-limit Omarchy plugin.
-# The limit is read and set only through asusctl; asusd saves it in
-# /etc/asusd/asusd.ron and restores it at boot and after waking from sleep.
+# Reads the kernel's charge_control_end_threshold directly; changes go through
+# the root-owned charge-limit-helper via pkexec (polkit action
+# org.omarchy.charge-limit.set). The backend in system/ applies the saved limit
+# from /etc/charge-limit.conf at boot and after waking from sleep.
 #
 #   charge-limit status        key<TAB>value lines for the bar widget
-#   charge-limit set <50-100>  asusctl battery limit <value>
-#   charge-limit setup         install asusctl and start asusd (password prompt)
-#   charge-limit uninstall     asusctl battery limit 100
+#   charge-limit set <50-100>  save and apply a limit (turns the limit on)
+#   charge-limit enable        turn the saved limit on
+#   charge-limit disable       charge to 100% again, keeping the saved limit
+#   charge-limit setup         install the backend (password prompt)
+#   charge-limit uninstall     remove the backend and restore 100%
 #   charge-limit profiles      power profile choices for charger and battery
 #   charge-limit profile <ac|battery> <power-saver|balanced|performance>
 #
@@ -18,25 +22,42 @@ set -u
 
 MIN=50
 MAX=100
+HELPER=/usr/local/libexec/charge-limit/charge-limit-helper
+UNINSTALLER=/usr/local/libexec/charge-limit/uninstall.sh
+PS_DIR=/sys/class/power_supply
+CONF=/etc/charge-limit.conf
+PKEXEC=pkexec
+SYSTEM_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../system" && pwd)
 
+# Test hook: point at a fake tree and a fake pkexec.
+if [[ -n ${CHARGE_LIMIT_TEST_ROOT:-} ]]; then
+  PS_DIR=$CHARGE_LIMIT_TEST_ROOT/sys/class/power_supply
+  CONF=$CHARGE_LIMIT_TEST_ROOT/etc/charge-limit.conf
+  HELPER=$CHARGE_LIMIT_TEST_ROOT/usr/local/libexec/charge-limit/charge-limit-helper
+  UNINSTALLER=$CHARGE_LIMIT_TEST_ROOT/usr/local/libexec/charge-limit/uninstall.sh
+  PKEXEC=${CHARGE_LIMIT_TEST_PKEXEC:-pkexec}
+fi
+
+# First system battery (not a peripheral such as a mouse); same rule as the helper.
 battery_dir() {
-  local d
-  for d in /sys/class/power_supply/BAT*; do
-    [[ -d $d ]] && { echo "$d"; return 0; }
+  local d first=""
+  for d in "$PS_DIR"/*; do
+    [[ $(head -c 32 "$d/type" 2>/dev/null) == Battery ]] || continue
+    [[ $(head -c 32 "$d/scope" 2>/dev/null) == Device ]] && continue
+    [[ -f $d/charge_control_end_threshold ]] && { echo "$d"; return 0; }
+    [[ -z $first ]] && first=$d
   done
+  [[ -n $first ]] && { echo "$first"; return 0; }
   return 1
 }
 
-read_int() { local v; v=$(tr -dc '0-9' <"$1" 2>/dev/null); echo "${v:-}"; }
+read_int() { local v; v=$(head -c 16 "$1" 2>/dev/null | tr -dc '0-9'); echo "${v:-}"; }
 
 valid_limit() { [[ $1 =~ ^[0-9]{1,3}$ ]] && ((10#$1 >= MIN && 10#$1 <= MAX)); }
 
-have_asusctl() { command -v asusctl >/dev/null 2>&1 && systemctl is-active --quiet asusd.service; }
+have_backend() { [[ -x $HELPER ]]; }
 
-# "Current battery charge limit: 80%" -> 80
-asusctl_limit() {
-  asusctl battery info 2>/dev/null | sed -n 's/.*charge limit: *\([0-9]\{1,3\}\)%.*/\1/p' | head -n1
-}
+conf_value() { sed -n "s/^$1=\([a-z0-9]\{1,3\}\)\$/\1/p" "$CONF" 2>/dev/null | head -n1; }
 
 # Firmware fan mode (quiet/balanced/performance). The power profile sets it:
 # power-profiles-daemon writes the matching value when the profile changes.
@@ -54,19 +75,19 @@ fan_rpm() {
 }
 
 cmd_status() {
-  local bat limit="" installed=no supported=no
+  local bat limit="" installed=no supported=no enabled="" configured="" persistent=no
   bat=$(battery_dir) || { printf 'present\tno\n'; return 0; }
   printf 'present\tyes\n'
-  if have_asusctl; then
-    installed=yes
-    limit=$(asusctl_limit)
-    [[ -n $limit ]] && supported=yes
-  else
-    # Before setup, show whether the laptop can take a limit at all.
-    [[ -f $bat/charge_control_end_threshold ]] && supported=yes
+  if [[ -f $bat/charge_control_end_threshold ]]; then
+    supported=yes
+    limit=$(read_int "$bat/charge_control_end_threshold")
+  fi
+  have_backend && installed=yes
+  if [[ -r $CONF ]]; then
+    enabled=$(conf_value ENABLED); configured=$(conf_value LIMIT)
+    [[ $installed == yes ]] && persistent=yes
   fi
 
-  # Charge, health and cycles are battery readings asusctl does not report.
   local full design health="" cycles
   full=$(read_int "$bat/energy_full"); design=$(read_int "$bat/energy_full_design")
   if [[ -z $full || -z $design ]]; then
@@ -80,6 +101,9 @@ cmd_status() {
   printf 'limit\t%s\n' "$limit"
   printf 'installed\t%s\n' "$installed"
   printf 'writable\t%s\n' "$installed"
+  printf 'enabled\t%s\n' "$enabled"
+  printf 'configured\t%s\n' "$configured"
+  printf 'persistent\t%s\n' "$persistent"
   printf 'capacity\t%s\n' "$(read_int "$bat/capacity")"
   printf 'status\t%s\n' "$(head -c 40 "$bat/status" 2>/dev/null | tr -d '\n\t')"
   printf 'health\t%s\n' "$health"
@@ -88,16 +112,23 @@ cmd_status() {
   printf 'fan_rpm\t%s\n' "$(fan_rpm)"
 }
 
+need_backend() { have_backend || { echo "The charge limit backend is not installed. Run: $0 setup" >&2; exit 3; }; }
+
 cmd_set() {
   local value=${1:-}
   valid_limit "$value" || { echo "Limit must be a whole number from $MIN to $MAX." >&2; return 2; }
-  have_asusctl || { echo "asusctl is not set up yet. Run: $0 setup" >&2; return 3; }
-  asusctl battery limit "$((10#$value))"
+  need_backend
+  "$PKEXEC" "$HELPER" set "$((10#$value))"
 }
 
 cmd_setup() {
   # pkexec shows Omarchy's graphical password prompt, so this works from the bar.
-  pkexec /bin/sh -c 'pacman -S --needed --noconfirm asusctl && systemctl start asusd.service'
+  "$PKEXEC" /bin/bash "$SYSTEM_DIR/install.sh"
+}
+
+cmd_uninstall() {
+  [[ -x $UNINSTALLER ]] || { echo "The charge limit backend is not installed." >&2; return 0; }
+  "$PKEXEC" "$UNINSTALLER"
 }
 
 profile_state_dir() { echo "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/powerprofiles"; }
@@ -153,9 +184,11 @@ cmd_profile() {
 case ${1:-status} in
   status) cmd_status ;;
   set) cmd_set "${2:-}" ;;
+  enable) need_backend; "$PKEXEC" "$HELPER" enable ;;
+  disable) need_backend; "$PKEXEC" "$HELPER" disable ;;
   profiles) cmd_profiles ;;
   profile) cmd_profile "${2:-}" "${3:-}" ;;
   setup) cmd_setup ;;
-  uninstall) have_asusctl && asusctl battery limit 100 ;;
-  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  uninstall) cmd_uninstall ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

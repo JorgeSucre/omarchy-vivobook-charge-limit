@@ -1,0 +1,17 @@
+[Unit]
+Description=Reapply the battery charge limit after waking from sleep
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+ConditionPathExists=/etc/charge-limit.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/charge-limit/charge-limit-helper apply
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=none
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

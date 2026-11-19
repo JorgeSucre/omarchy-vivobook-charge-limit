@@ -14,8 +14,8 @@
   "preset.full": "Full",
   "custom": "Custom",
   "apply": "Apply %1%",
-  "setup.button": "Install asusctl",
-  "setup.hint": "Installs asusctl, which stores the limit and restores it after a reboot and after waking from sleep. Asks for your password once.",
+  "setup.button": "Install charge limit",
+  "setup.hint": "Installs a small system service that applies the limit at boot and after waking from sleep, and lets this panel change it. Asks for your password once.",
   "setup.failed": "Setup was cancelled or failed.",
   "set.failed": "Could not change the limit.",
   "health": "Health",
@@ -39,5 +39,8 @@
   "fan.low-power": "Low power",
   "fan.balanced": "Balanced",
   "fan.performance": "Performance",
-  "fan.rpm": "%1 RPM"
+  "fan.rpm": "%1 RPM",
+  "status.off": "Limit off · charging to 100%",
+  "toggle.off": "Turn limit off",
+  "toggle.on": "Turn limit on (%1%)"
 }

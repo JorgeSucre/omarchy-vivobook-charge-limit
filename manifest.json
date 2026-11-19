@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "Assem130",
   "license": "MIT",
-  "description": "Cap battery charging on ASUS laptops through asusctl (60/80/100% or custom) to preserve battery health.",
+  "description": "Cap battery charging on ASUS laptops through the kernel charge threshold (60/80/100% or custom) to preserve battery health.",
   "kinds": [
     "bar-widget"
   ],

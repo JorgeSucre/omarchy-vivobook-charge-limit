@@ -8,7 +8,8 @@ import qs.Ui
 
 // Charge Limit bar widget: a leaf icon with the active limit, and a panel to
 // pick 60/80/100% or a custom value (50-100%). All reading and writing goes
-// through bin/charge-limit; asusd keeps the limit across boot and resume.
+// through bin/charge-limit; the native backend (system/) writes the kernel's
+// charge_control_end_threshold and restores it at boot and after resume.
 Panel {
   id: root
   moduleName: "assem.charge-limit"
@@ -31,6 +32,10 @@ Panel {
   readonly property bool supported: info.supported === "yes"
   readonly property bool installed: info.installed === "yes" && info.writable === "yes"
   readonly property int limit: parseInt(info.limit, 10) || 100
+  // The saved limit is kept while the limit is off (enabled === "no").
+  readonly property bool limitEnabled: info.enabled !== "no"
+  readonly property int configured: parseInt(info.configured, 10) || 80
+  readonly property bool persistent: info.persistent === "yes"
   readonly property int capacity: parseInt(info.capacity, 10) || 0
   readonly property bool busy: setProc.running || setupProc.running
 
@@ -63,6 +68,7 @@ Panel {
     if (!supported) return strings.t("status.unsupported")
     if (!installed) return strings.t("status.setup")
     if (info.status === "Discharging") return strings.t("status.onBattery")
+    if (!limitEnabled) return strings.t("status.off")
     if (limit >= 100) return strings.t("status.full")
     if (info.status === "Charging") return strings.t("status.chargingTo").arg(num(limit))
     if (aboveLimit) return strings.t("status.paused").arg(num(capacity))
@@ -112,6 +118,13 @@ Panel {
     if (!installed || busy || value < 50 || value > 100) return
     error = ""
     setProc.command = [helper, "set", String(value)]
+    setProc.running = true
+  }
+
+  function toggleEnabled() {
+    if (!installed || busy) return
+    error = ""
+    setProc.command = [helper, limitEnabled ? "disable" : "enable"]
     setProc.running = true
   }
 
@@ -385,6 +398,18 @@ Panel {
             }
           }
 
+          Button {
+            width: parent.width
+            text: root.limitEnabled ? strings.t("toggle.off")
+                                    : strings.t("toggle.on").arg(root.num(root.configured))
+            fontSize: Style.font.bodySmall
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+            bordered: true
+            enabled: !root.busy
+            onClicked: root.toggleEnabled()
+          }
+
           Row {
             width: parent.width
             spacing: Style.space(10)
@@ -537,7 +562,7 @@ Panel {
             width: (parent.width - parent.spacing) / 2
             spacing: Style.spacing.labelGap
             InfoPair { label: strings.t("cycles"); value: root.info.cycles ? root.num(parseInt(root.info.cycles, 10)) : "—" }
-            InfoPair { label: strings.t("persist"); value: root.installed ? strings.t("yes") : strings.t("no") }
+            InfoPair { label: strings.t("persist"); value: root.persistent ? strings.t("yes") : strings.t("no") }
           }
         }
       }

@@ -1,0 +1,13 @@
+f3d7e295383ce49c336d2f998786dd89b669b6efac11264f305b68ff005f2ba7  /etc/polkit-1/rules.d/50-charge-limit.rules
+c1ab1f7b21e33659df481ff24538163b0262a28f06292523d09e50eea56144ae  /etc/polkit-1/rules.d/50-io.github.jorgesucre.vivobook-charge-limit.rules
+773213ad676eee9aa73b859d83f1974bb95f5770d9d372c9c077dff4aa191637  /etc/systemd/system/charge-limit-resume.service
+7bbcf23dd6dc69159b1389def239aee4c778fda9c185552e828a33cd4236ac6c  /etc/systemd/system/charge-limit-resume.service
+8503ee8e5fc423d834ddcc95921d42edc6cbe3e89ec0ada5a7353ad221c48f47  /etc/systemd/system/charge-limit.service
+fa2360cf49aca798215bf58b7a34ed86dc8f18bf2f4e8ee2795f2ec3acfd648f  /etc/systemd/system/charge-limit.service
+223074d0706dff23e4d1b4252b61b09f21b1c224bc02ab8364452fa5e067437d  /usr/local/libexec/charge-limit/charge-limit-helper
+a4ff2a5b48eeac2df44c592d5969b1670d78ea6377b9908ee5520eccef54fe0f  /usr/local/libexec/charge-limit/charge-limit-helper
+2a5e33ac724225da6909bb51ca9faca3124e4d98c89c37b2136175c97fe6c20a  /usr/local/libexec/charge-limit/uninstall.sh
+6abcbbc25b26d63ad3f8c23d0c6c8577bb7f283414bb277b4c91b9f4bd7c70b0  /usr/local/libexec/charge-limit/uninstall.sh
+ca1a32db1b46cc57a69578140119945b7b9be6c242e3e0d17fc98ef422d30c63  /usr/local/libexec/charge-limit/uninstall.sh
+af45e61253ced1a3802613e47d61ead12aec466438e427bf1dff2eb2c442d174  /usr/share/polkit-1/actions/io.github.jorgesucre.vivobook-charge-limit.policy
+6a3644ce920b825be04f85e12dedf9d5523b45bc1971e6e2071c720ae9e6b562  /usr/share/polkit-1/actions/org.omarchy.charge-limit.policy

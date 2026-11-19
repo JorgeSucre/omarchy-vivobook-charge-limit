@@ -1,9 +1,9 @@
 #!/bin/bash
 # Battery charge limit helper for the Omarchy VivoBook Charge Limit plugin (io.github.jorgesucre.vivobook-charge-limit).
 # Reads the kernel's charge_control_end_threshold directly; changes go through
-# the root-owned charge-limit-helper via pkexec (polkit action
+# the root-owned vivobook-charge-limit-helper via pkexec (polkit action
 # io.github.jorgesucre.vivobook-charge-limit.set). The backend in system/ applies the saved limit
-# from /etc/charge-limit.conf at boot and after waking from sleep.
+# from /etc/vivobook-charge-limit.conf at boot and after waking from sleep.
 #
 #   charge-limit status        key<TAB>value lines for the bar widget
 #   charge-limit set <50-100>  save and apply a limit (turns the limit on)
@@ -22,10 +22,11 @@ set -u
 
 MIN=50
 MAX=100
-HELPER=/usr/local/libexec/charge-limit/charge-limit-helper
-UNINSTALLER=/usr/local/libexec/charge-limit/uninstall.sh
+HELPER=/usr/local/libexec/vivobook-charge-limit/vivobook-charge-limit-helper
+UNINSTALLER=/usr/local/libexec/vivobook-charge-limit/uninstall.sh
 PS_DIR=/sys/class/power_supply
-CONF=/etc/charge-limit.conf
+CONF=/etc/vivobook-charge-limit.conf
+TXN=/var/lib/vivobook-charge-limit/txn
 PKEXEC=pkexec
 SYSTEMCTL=systemctl
 SYSTEM_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../system" && pwd)
@@ -33,9 +34,10 @@ SYSTEM_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../system" && p
 # Test hook: point at a fake tree and a fake pkexec.
 if [[ -n ${CHARGE_LIMIT_TEST_ROOT:-} ]]; then
   PS_DIR=$CHARGE_LIMIT_TEST_ROOT/sys/class/power_supply
-  CONF=$CHARGE_LIMIT_TEST_ROOT/etc/charge-limit.conf
-  HELPER=$CHARGE_LIMIT_TEST_ROOT/usr/local/libexec/charge-limit/charge-limit-helper
-  UNINSTALLER=$CHARGE_LIMIT_TEST_ROOT/usr/local/libexec/charge-limit/uninstall.sh
+  CONF=$CHARGE_LIMIT_TEST_ROOT/etc/vivobook-charge-limit.conf
+  TXN=$CHARGE_LIMIT_TEST_ROOT/var/lib/vivobook-charge-limit/txn
+  HELPER=$CHARGE_LIMIT_TEST_ROOT/usr/local/libexec/vivobook-charge-limit/vivobook-charge-limit-helper
+  UNINSTALLER=$CHARGE_LIMIT_TEST_ROOT/usr/local/libexec/vivobook-charge-limit/uninstall.sh
   PKEXEC=${CHARGE_LIMIT_TEST_PKEXEC:-pkexec}
   SYSTEMCTL=${CHARGE_LIMIT_TEST_SYSTEMCTL:-systemctl}
 fi
@@ -88,13 +90,15 @@ fan_rpm() {
 
 cmd_status() {
   local bat limit="" installed=no supported=no enabled="" configured="" persistent=no
-  local config=missing boot=disabled resume=disabled mismatch=no k v
+  local config=missing boot=disabled resume=disabled mismatch=no pending=no k v
   bat=$(battery_dir) || { printf 'present\tno\n'; return 0; }
   printf 'present\tyes\n'
   if [[ -f $bat/charge_control_end_threshold ]]; then
     supported=yes
     limit=$(read_int "$bat/charge_control_end_threshold")
   fi
+  # An install or uninstall was interrupted; rerunning either one finishes or undoes it.
+  [[ -d $TXN ]] && pending=yes
   if have_backend; then
     installed=yes
     # The helper's own strict parser (readable by any user, writes nothing).
@@ -105,10 +109,10 @@ cmd_status() {
         configured) [[ $v =~ ^[0-9]{1,3}$ ]] && configured=$v ;;
       esac
     done < <(CHARGE_LIMIT_TEST_ROOT=${CHARGE_LIMIT_TEST_ROOT:-} "$HELPER" check 2>/dev/null)
-    boot=$(unit_state charge-limit.service)
-    resume=$(unit_state charge-limit-resume.service)
+    boot=$(unit_state vivobook-charge-limit.service)
+    resume=$(unit_state vivobook-charge-limit-resume.service)
     # Persistent only if the config is valid and both units are enabled and healthy.
-    [[ $config == present && $boot == enabled && $resume == enabled ]] && persistent=yes
+    [[ $config == present && $boot == enabled && $resume == enabled && $pending == no ]] && persistent=yes
     if [[ $config == present && -n $limit ]]; then
       local want=$configured
       [[ $enabled == no ]] && want=$MAX
@@ -136,6 +140,7 @@ cmd_status() {
   printf 'boot\t%s\n' "$boot"
   printf 'resume\t%s\n' "$resume"
   printf 'mismatch\t%s\n' "$mismatch"
+  printf 'pending\t%s\n' "$pending"
   printf 'capacity\t%s\n' "$(read_int "$bat/capacity")"
   printf 'status\t%s\n' "$(head -c 40 "$bat/status" 2>/dev/null | tr -d '\n\t')"
   printf 'health\t%s\n' "$health"

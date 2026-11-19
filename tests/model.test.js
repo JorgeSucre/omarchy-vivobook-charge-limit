@@ -80,6 +80,11 @@ test("disabled limit shows Off (saved value)", () => {
   assert.equal(v.limit, 100)
 })
 
+test("interrupted backend install/uninstall warns first", () => {
+  const v = CL.viewState(ready({ pending: "yes", mismatch: "yes" }), {})
+  assert.equal(v.warning, "warn.pending")
+})
+
 test("hardware/config mismatch warns", () => {
   const v = CL.viewState(ready({ limit: "100", mismatch: "yes" }), {})
   assert.equal(v.warning, "warn.mismatch")

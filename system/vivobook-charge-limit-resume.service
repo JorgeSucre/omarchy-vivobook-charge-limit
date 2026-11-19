@@ -1,0 +1,34 @@
+[Unit]
+Description=Reapply the battery charge limit after waking from sleep
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+ConditionPathExists=/etc/vivobook-charge-limit.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/vivobook-charge-limit/vivobook-charge-limit-helper apply --wait
+TimeoutStartSec=60
+# Hardening. Not ProtectKernelTunables: it makes /sys read-only and the
+# helper must write charge_control_end_threshold. CapabilityBoundingSet= is
+# left out until verified on hardware (see README, "Hardening").
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=none
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

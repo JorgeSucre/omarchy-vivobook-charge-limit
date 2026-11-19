@@ -16,7 +16,7 @@
   "apply.unsupported": "The battery charge threshold is not available. Nothing changed.",
   "apply.writeFailed": "Could not write the threshold. Nothing changed; the battery reports %1%.",
   "apply.firmware": "The firmware did not accept %1% and kept %2%. The saved setting was not changed.",
-  "apply.configInvalid": "/etc/charge-limit.conf is invalid. Fix or delete it, then try again.",
+  "apply.configInvalid": "/etc/vivobook-charge-limit.conf is invalid. Fix or delete it, then try again.",
   "apply.rollbackFailed": "The change failed and the previous value could not be restored. The battery reports %1%.",
   "apply.failed": "Could not change the limit (error %1).",
   "saved": "Saved limit",
@@ -33,8 +33,8 @@
   "persist": "Persistent",
   "yes": "Yes",
   "no": "No",
-  "warn.configInvalid": "/etc/charge-limit.conf is invalid, so the limit is not applied at boot. Pick a limit to rewrite it.",
-  "warn.serviceFailed": "The charge limit service failed. See: journalctl -u charge-limit -u charge-limit-resume",
+  "warn.configInvalid": "/etc/vivobook-charge-limit.conf is invalid, so the limit is not applied at boot. Pick a limit to rewrite it.",
+  "warn.serviceFailed": "The charge limit service failed. See: journalctl -u vivobook-charge-limit -u vivobook-charge-limit-resume",
   "warn.serviceDisabled": "The boot or resume service is disabled, so the limit is not restored after a reboot or sleep.",
   "warn.mismatch": "The battery reports %1%, but the saved setting is %2%.",
   "state.paused": "Charging paused · at %1%",
@@ -42,5 +42,6 @@
   "state.holding": "Holding at limit · %1%",
   "hint.paused": "The battery is above the %1% limit, so it is not charging while plugged in. Charging resumes once it is below %1%.",
   "hint.draining": "The battery is above the %1% limit and is discharging while plugged in, down to %1%.",
-  "persist.mismatch": "Mismatch"
+  "persist.mismatch": "Mismatch",
+  "warn.pending": "An install or uninstall of the backend was interrupted. To finish or undo it, run: sudo ~/.config/omarchy/plugins/io.github.jorgesucre.vivobook-charge-limit/system/install.sh --recover"
 }

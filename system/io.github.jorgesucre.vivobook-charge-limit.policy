@@ -2,7 +2,7 @@
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
-  <action id="org.omarchy.charge-limit.set">
+  <action id="io.github.jorgesucre.vivobook-charge-limit.set">
     <description>Change the battery charge limit</description>
     <message>Authentication is required to change the battery charge limit</message>
     <defaults>

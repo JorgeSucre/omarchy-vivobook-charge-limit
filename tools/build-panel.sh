@@ -26,7 +26,7 @@ fi
 build() {
   awk -v anchor="$ANCHOR" '
     $0 == anchor {
-      print "        // ---------- Charge limit (jorgesucre.vivobook-charge-limit) ----------"
+      print "        // ---------- Charge limit (io.github.jorgesucre.vivobook-charge-limit) ----------"
       print "        ChargeLimitSection {"
       print "          width: parent.width"
       print "          bar: root.bar"

@@ -309,19 +309,19 @@ fresh
 check "install succeeds" rc 0 I
 for f in usr/local/libexec/charge-limit/charge-limit-helper:755 usr/local/libexec/charge-limit/uninstall.sh:755 \
          etc/systemd/system/charge-limit.service:644 etc/systemd/system/charge-limit-resume.service:644 \
-         usr/share/polkit-1/actions/org.omarchy.charge-limit.policy:644 etc/charge-limit.conf:644; do
+         usr/share/polkit-1/actions/io.github.jorgesucre.vivobook-charge-limit.policy:644 etc/charge-limit.conf:644; do
   check "installed ${f%%:*} mode ${f##*:}" test "$(stat -c %a "$R/${f%%:*}" 2>/dev/null)" = "${f##*:}"
 done
-check "no passwordless rule by default" test ! -e "$R/etc/polkit-1/rules.d/50-charge-limit.rules"
+check "no passwordless rule by default" test ! -e "$R/etc/polkit-1/rules.d/50-io.github.jorgesucre.vivobook-charge-limit.rules"
 check "boot unit enabled" enabled charge-limit.service
 check "resume unit enabled" enabled charge-limit-resume.service
 check "daemon-reload ran" grep -qx daemon-reload "$SC_DIR/log"
 check "default config 80 applied" test "$(thr)" = 80
 check "backup dir cleaned up" test -z "$(ls -A "$TMPDIR")"
 check "--passwordless installs the rule" rc 0 I --passwordless
-check "  ...rule present" test -e "$R/etc/polkit-1/rules.d/50-charge-limit.rules"
+check "  ...rule present" test -e "$R/etc/polkit-1/rules.d/50-io.github.jorgesucre.vivobook-charge-limit.rules"
 check "reinstall without --passwordless removes the rule" rc 0 I
-check "  ...rule gone" test ! -e "$R/etc/polkit-1/rules.d/50-charge-limit.rules"
+check "  ...rule gone" test ! -e "$R/etc/polkit-1/rules.d/50-io.github.jorgesucre.vivobook-charge-limit.rules"
 check "unknown install option -> 2" rc 2 I --no-passwordless
 check "--limit 40 -> 2" rc 2 I --limit 40
 fresh
@@ -358,7 +358,7 @@ fresh; I >/dev/null 2>&1
 check "own installed units are not a conflict (reinstall)" rc 0 I
 
 echo "install: rollback on failure (M1)"
-STAGES=(helper units polkit polkit-rule config reload enable)
+STAGES=(helper units polkit polkit-legacy polkit-rule config reload enable)
 for st in "${STAGES[@]}"; do
   fresh; before=$(snap)
   check "fresh install failing at '$st' -> 1" rc 1 env CHARGE_LIMIT_TEST_FAIL_AT="$st" \
@@ -389,6 +389,52 @@ check "successful upgrade" rc 0 I --limit 90
 check "  ...keeps the existing config" conf_is "ENABLED=no LIMIT=55 "
 fresh; rm "$B/charge_control_end_threshold"
 check "install without interface still succeeds (applied later)" rc 0 I
+
+echo "install: migration from the org.omarchy.* polkit namespace"
+LP=usr/share/polkit-1/actions/org.omarchy.charge-limit.policy
+LR=etc/polkit-1/rules.d/50-charge-limit.rules
+NP=usr/share/polkit-1/actions/io.github.jorgesucre.vivobook-charge-limit.policy
+NR=etc/polkit-1/rules.d/50-io.github.jorgesucre.vivobook-charge-limit.rules
+legacy_files() {
+  mkdir -p "$R/usr/share/polkit-1/actions" "$R/etc/polkit-1/rules.d"
+  sed 's/io\.github\.jorgesucre\.vivobook-charge-limit\.set/org.omarchy.charge-limit.set/' \
+    "$REPO/system/io.github.jorgesucre.vivobook-charge-limit.policy" >"$R/$LP"
+  sed 's/io\.github\.jorgesucre\.vivobook-charge-limit\.set/org.omarchy.charge-limit.set/' \
+    "$REPO/system/50-io.github.jorgesucre.vivobook-charge-limit.rules" >"$R/$LR"
+}
+fresh; legacy_files
+check "upgrade from legacy install succeeds" rc 0 I
+check "  ...legacy policy removed" test ! -e "$R/$LP"
+check "  ...legacy passwordless rule removed" test ! -e "$R/$LR"
+check "  ...new policy installed" test -f "$R/$NP"
+check "  ...no new rule without --passwordless" test ! -e "$R/$NR"
+check "  ...no polkit file names the legacy action" \
+  eval '! grep -rqsF org.omarchy.charge-limit.set "$R/usr/share/polkit-1" "$R/etc/polkit-1"'
+check "  ...exactly one action bound to the helper" \
+  test "$(grep -rlsF '>/usr/local/libexec/charge-limit/charge-limit-helper<' "$R/usr/share/polkit-1/actions" | wc -l)" = 1
+fresh; legacy_files
+check "legacy --passwordless upgrade keeps passwordless only via the new rule" rc 0 I --passwordless
+check "  ...new rule present, legacy rule gone" eval 'test -f "$R/$NR" && test ! -e "$R/$LR"'
+check "  ...new rule names only the new action" \
+  eval 'grep -qF io.github.jorgesucre.vivobook-charge-limit.set "$R/$NR" && ! grep -qF org.omarchy "$R/$NR"'
+fresh; mkdir -p "$R/etc/polkit-1/rules.d"; echo '// someone else' >"$R/$LR"
+check "foreign file with a legacy name is left alone" rc 0 I
+check "  ...still there, unchanged" grep -qx '// someone else' "$R/$LR"
+fresh; mkdir -p "$R/usr/share/polkit-1/actions"; ln -s /dev/null "$R/$LP"
+check "legacy-named symlink is not followed or removed" rc 0 I
+check "  ...symlink kept" test -L "$R/$LP"
+for st in polkit-legacy polkit-rule config reload enable; do
+  fresh; legacy_files; before=$(snap)
+  check "legacy upgrade failing at '$st' -> 1" rc 1 env CHARGE_LIMIT_TEST_FAIL_AT="$st" \
+    CHARGE_LIMIT_TEST_ROOT="$R" CHARGE_LIMIT_TEST_SYSTEMCTL="$MOCK_SC" "$INSTALL"
+  check "  ...legacy files restored, nothing new left" test "$(snap)" = "$before"
+done
+fresh; I >/dev/null 2>&1; legacy_files
+check "uninstall also removes legacy polkit files" rc 0 U
+check "  ...no files left" test -z "$(find "$R" -path "$R/sys" -prune -o -type f -print)"
+fresh; I >/dev/null 2>&1; mkdir -p "$R/etc/polkit-1/rules.d"; echo '// someone else' >"$R/$LR"
+check "uninstall leaves a foreign legacy-named file" rc 0 U
+check "  ...still there" test -f "$R/$LR"
 
 echo "uninstall"
 fresh; I >/dev/null 2>&1
@@ -480,8 +526,14 @@ echo "static checks"
 check "unit ExecStart uses the fixed helper path with --wait" \
   grep -qx 'ExecStart=/usr/local/libexec/charge-limit/charge-limit-helper apply --wait' "$REPO/system/charge-limit.service"
 check "polkit exec.path matches the helper path" \
-  grep -q '>/usr/local/libexec/charge-limit/charge-limit-helper<' "$REPO/system/org.omarchy.charge-limit.policy"
-check "polkit default requires admin auth" grep -q '<allow_active>auth_admin_keep</allow_active>' "$REPO/system/org.omarchy.charge-limit.policy"
+  grep -q '>/usr/local/libexec/charge-limit/charge-limit-helper<' "$REPO/system/io.github.jorgesucre.vivobook-charge-limit.policy"
+check "polkit action id is io.github.jorgesucre.vivobook-charge-limit.set" \
+  grep -q '<action id="io.github.jorgesucre.vivobook-charge-limit.set">' "$REPO/system/io.github.jorgesucre.vivobook-charge-limit.policy"
+check "no org.omarchy polkit namespace in shipped polkit files" \
+  eval '! grep -qF org.omarchy "$REPO"/system/*.policy "$REPO"/system/*.rules'
+check "manifest id matches the README and setup hint" eval \
+  'id=$(python3 -c "import json; print(json.load(open(\"$REPO/manifest.json\"))[\"id\"])"); test "$id" = io.github.jorgesucre.vivobook-charge-limit && grep -qF "plugins/$id/system/install.sh" "$REPO/i18n/en.json" && grep -qF "omarchy plugin enable $id" "$REPO/README.md"'
+check "polkit default requires admin auth" grep -q '<allow_active>auth_admin_keep</allow_active>' "$REPO/system/io.github.jorgesucre.vivobook-charge-limit.policy"
 check "units do not set ProtectKernelTunables" eval '! grep -q "^ProtectKernelTunables" "$REPO"/system/*.service'
 for f in bin/charge-limit system/charge-limit-helper system/install.sh system/uninstall.sh tests/run.sh tools/build-panel.sh; do
   check "bash -n $f" bash -n "$REPO/$f"

@@ -463,7 +463,7 @@ Panel {
           }
         }
 
-        // ---------- Charge limit (jorgesucre.vivobook-charge-limit) ----------
+        // ---------- Charge limit (io.github.jorgesucre.vivobook-charge-limit) ----------
         ChargeLimitSection {
           width: parent.width
           bar: root.bar

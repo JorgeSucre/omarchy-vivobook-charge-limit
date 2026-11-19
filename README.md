@@ -1,6 +1,8 @@
 # Omarchy VivoBook Charge Limit
 
-Plugin id: `jorgesucre.vivobook-charge-limit`
+Plugin id: `io.github.jorgesucre.vivobook-charge-limit`
+
+![The Power popup with the Charge limit section, on an ASUS VivoBook 14 X1404VA](preview.png)
 
 Native battery charge limit management for ASUS VivoBook laptops on Omarchy Linux, integrated into
 the original Power popup. It caps charging to preserve battery health using the kernel's own
@@ -84,8 +86,8 @@ controls. Reports from other models are welcome.
 | Config `ENABLED=yes|no`, `LIMIT=50-100` | `/etc/charge-limit.conf` | read by all, written by the helper |
 | `charge-limit.service`: applies the config at boot | `/etc/systemd/system/` | root |
 | `charge-limit-resume.service`: re-applies after suspend/hibernate | `/etc/systemd/system/` | root |
-| polkit action `org.omarchy.charge-limit.set` | `/usr/share/polkit-1/actions/` | — |
-| optional rule (only with `--passwordless`): `wheel` users change it without a password | `/etc/polkit-1/rules.d/50-charge-limit.rules` | — |
+| polkit action `io.github.jorgesucre.vivobook-charge-limit.set` | `/usr/share/polkit-1/actions/` | — |
+| optional rule (only with `--passwordless`): `wheel` users change it without a password | `/etc/polkit-1/rules.d/50-io.github.jorgesucre.vivobook-charge-limit.rules` | — |
 
 **The section** reads `bin/charge-limit status` when the popup opens, when UPower reports a power-source
 or battery-state change while it is open, and after an Apply. There is no polling timer. The charge bar
@@ -126,6 +128,22 @@ flags a changed Power popup; then run `tools/build-panel.sh --sync` (it only rea
 The plugin touches nothing outside the popup. It does not change power profiles, `platform_profile`, fans,
 the battery service or its low-battery warnings.
 
+## Why the manifest declares `clonedFrom`
+
+The guide says to remove `omarchy.clonedFrom` before publishing, because it is normally left over
+from `omarchy plugin clone`. Here it is intentional. In Omarchy 4.0.0.alpha
+(`shell/services/PluginRegistry.qml`) it is the only thing that makes Omarchy:
+
+- put the plugin in the Power widget's place in the bar when it is enabled, and bring the original
+  Power widget back when it is disabled (`setEnabled`, `restoreCloneSource`);
+- send calls addressed to `omarchy.power` to this plugin (`resolveEnabledId`): `SUPER + CTRL + P`,
+  `panel omarchy.power` in `shortcuts`, and the menu's *Show/Hide Battery %*
+  (`omarchy-shell omarchy.power togglePercentage`).
+
+`omarchy.power` declares no host capabilities, so `clonedFrom` grants no extra permissions.
+Without it, there would be two battery icons, and the keyboard shortcut and menu would open the
+popup that has no charge limit.
+
 ## Install
 
 1. Add the plugin:
@@ -133,11 +151,11 @@ the battery service or its low-battery warnings.
    omarchy plugin add https://github.com/JorgeSucre/omarchy-vivobook-charge-limit
    ```
    Do not enable it yet. Omarchy clones it to
-   `~/.config/omarchy/plugins/jorgesucre.vivobook-charge-limit`.
+   `~/.config/omarchy/plugins/io.github.jorgesucre.vivobook-charge-limit`.
 
 2. Read the backend scripts in `system/`, then install the backend (once, as root):
    ```bash
-   cd ~/.config/omarchy/plugins/jorgesucre.vivobook-charge-limit
+   cd ~/.config/omarchy/plugins/io.github.jorgesucre.vivobook-charge-limit
    sudo ./system/install.sh                   # default limit 80%; each change asks for a password
    sudo ./system/install.sh --limit 60        # other starting limit (new installs only)
    sudo ./system/install.sh --passwordless    # opt in: wheel users change it without a password
@@ -150,7 +168,7 @@ the battery service or its low-battery warnings.
 
 3. Enable it, which switches the Power widget to it:
    ```bash
-   omarchy plugin enable jorgesucre.vivobook-charge-limit
+   omarchy plugin enable io.github.jorgesucre.vivobook-charge-limit
    ```
    Enabling a `clonedFrom: omarchy.power` plugin replaces the Power entry in your bar layout in place,
    and `omarchy-shell omarchy.power …` IPC calls are routed to it. There is still one battery icon.
@@ -166,8 +184,8 @@ Verify: click the battery icon. The popup is the usual one, with a *Charge limit
 ## Remove / roll back
 
 ```bash
-omarchy plugin disable jorgesucre.vivobook-charge-limit   # puts Omarchy's own Power widget back
-omarchy plugin remove jorgesucre.vivobook-charge-limit    # deletes the plugin folder
+omarchy plugin disable io.github.jorgesucre.vivobook-charge-limit   # puts Omarchy's own Power widget back
+omarchy plugin remove io.github.jorgesucre.vivobook-charge-limit    # deletes the plugin folder
 sudo /usr/local/libexec/charge-limit/uninstall.sh         # remove the backend, back to 100%
 #   --keep-limit: leave the threshold; --keep-config: keep /etc/charge-limit.conf
 ```

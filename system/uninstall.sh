@@ -44,9 +44,16 @@ sc disable charge-limit.service charge-limit-resume.service >/dev/null 2>&1 || t
 
 rm -f "$ROOT/etc/systemd/system/charge-limit.service" \
       "$ROOT/etc/systemd/system/charge-limit-resume.service" \
-      "$ROOT/usr/share/polkit-1/actions/org.omarchy.charge-limit.policy" \
-      "$ROOT/etc/polkit-1/rules.d/50-charge-limit.rules" \
+      "$ROOT/usr/share/polkit-1/actions/io.github.jorgesucre.vivobook-charge-limit.policy" \
+      "$ROOT/etc/polkit-1/rules.d/50-io.github.jorgesucre.vivobook-charge-limit.rules" \
       "$LIBEXEC/charge-limit-helper" "$LIBEXEC/uninstall.sh"
+# Files from earlier releases (org.omarchy.* namespace), removed only if ours.
+legacy() {  # legacy <path> <marker>
+  [[ -f $ROOT$1 && ! -L $ROOT$1 ]] && grep -qsF -- "$2" "$ROOT$1" && rm -f "$ROOT$1"
+  return 0
+}
+legacy /usr/share/polkit-1/actions/org.omarchy.charge-limit.policy /usr/local/libexec/charge-limit/charge-limit-helper
+legacy /etc/polkit-1/rules.d/50-charge-limit.rules org.omarchy.charge-limit.set
 [[ $KEEP_CONFIG == yes ]] || rm -f "$ROOT/etc/charge-limit.conf"
 rmdir "$LIBEXEC" 2>/dev/null || true
 

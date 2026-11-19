@@ -14,10 +14,15 @@
   - `set`/`enable`/`disable` are transactions: write the threshold, read it back, then save the config. On failure the
     previous threshold is restored and the config is unchanged (exit 4/5); if even that fails, exit 7.
   - Its test hooks (`CHARGE_LIMIT_TEST_*`: fake tree, fake firmware, wait time) are ignored when it runs as root.
-- **Who may run it:** the polkit action `org.omarchy.charge-limit.set` is bound to that exact path (`exec.path`).
+- **Who may run it:** the polkit action `io.github.jorgesucre.vivobook-charge-limit.set` is bound to that exact path (`exec.path`).
   Default: an admin password, remembered briefly (`auth_admin_keep`), for active local sessions only.
-  The rule `50-charge-limit.rules`, installed only with `install.sh --passwordless`, makes it passwordless for
+  The rule `50-io.github.jorgesucre.vivobook-charge-limit.rules`, installed only with `install.sh --passwordless`, makes it passwordless for
   `wheel` users in an active local session. The panel's Install button never installs it.
+- **Upgrading from an earlier release:** releases before 1.0.0 used the polkit action `org.omarchy.charge-limit.set`
+  (`org.omarchy.charge-limit.policy`, `50-charge-limit.rules`). The installer removes those files in the same transaction
+  that installs the new ones, so no old action or passwordless rule is left behind. It removes a legacy file only if it is
+  a regular file that names this helper or that action. Anything else with those names is left alone and reported. The
+  uninstaller removes them too.
 - **The battery popup** (QML, as your user) only runs `bin/charge-limit status` and `bin/charge-limit set <50-100>`.
   It never writes sysfs, never calls pkexec itself and has no install button. The value is validated in QML, in the
   CLI and again in the helper.

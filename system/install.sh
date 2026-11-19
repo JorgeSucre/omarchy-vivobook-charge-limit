@@ -53,7 +53,13 @@ fi
 
 LIBEXEC=/usr/local/libexec/charge-limit
 HELPER=$LIBEXEC/charge-limit-helper
-RULE=/etc/polkit-1/rules.d/50-charge-limit.rules
+POLICY=/usr/share/polkit-1/actions/io.github.jorgesucre.vivobook-charge-limit.policy
+RULE=/etc/polkit-1/rules.d/50-io.github.jorgesucre.vivobook-charge-limit.rules
+# Earlier releases used the org.omarchy.* polkit namespace. An upgrade removes
+# those files so no stale action or rule keeps granting access to the helper.
+LEGACY_ACTION=org.omarchy.charge-limit.set
+LEGACY_POLICY=/usr/share/polkit-1/actions/org.omarchy.charge-limit.policy
+LEGACY_RULE=/etc/polkit-1/rules.d/50-charge-limit.rules
 CONF=/etc/charge-limit.conf
 UNITS=(charge-limit.service charge-limit-resume.service)
 OWN=()
@@ -166,6 +172,23 @@ drop() {  # remove a file we used to install, with backup
   backup "$1" && rm -f "$ROOT$1"
 }
 
+# Remove a legacy polkit file (with backup) only if it is ours: a regular file
+# that names $2. Anything else is left alone and reported.
+drop_legacy() {  # drop_legacy <path> <marker>
+  local dest=$ROOT$1
+  [[ -e $dest || -L $dest ]] || return 0
+  if [[ -f $dest && ! -L $dest ]] && grep -qsF -- "$2" "$dest"; then
+    echo "    removing legacy $1"
+    drop "$1"
+  else
+    echo "    leaving $1: it does not look like this plugin's file; check it by hand" >&2
+  fi
+}
+
+migrate_legacy() {
+  drop_legacy "$LEGACY_POLICY" "$HELPER" && drop_legacy "$LEGACY_RULE" "$LEGACY_ACTION"
+}
+
 rollback() {
   echo "Install failed; rolling back. The battery threshold was not changed." >&2
   local i
@@ -200,9 +223,10 @@ step helper && put "$SRC/charge-limit-helper" "$HELPER" 0755 \
   && put "$SRC/uninstall.sh" "$LIBEXEC/uninstall.sh" 0755 || rollback
 step units && put "$SRC/charge-limit.service" /etc/systemd/system/charge-limit.service 0644 \
   && put "$SRC/charge-limit-resume.service" /etc/systemd/system/charge-limit-resume.service 0644 || rollback
-step polkit && put "$SRC/org.omarchy.charge-limit.policy" /usr/share/polkit-1/actions/org.omarchy.charge-limit.policy 0644 || rollback
+step polkit && put "$SRC/${POLICY##*/}" "$POLICY" 0644 || rollback
+step polkit-legacy && migrate_legacy || rollback
 if [[ $PASSWORDLESS == yes ]]; then
-  step polkit-rule && put "$SRC/50-charge-limit.rules" "$RULE" 0644 || rollback
+  step polkit-rule && put "$SRC/${RULE##*/}" "$RULE" 0644 || rollback
 else
   [[ -e $ROOT$RULE ]] && echo "    removing the passwordless polkit rule (rerun with --passwordless to keep it)"
   step polkit-rule && drop "$RULE" || rollback

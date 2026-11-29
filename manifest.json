@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.jorgesucre.vivobook-charge-limit",
   "name": "Omarchy VivoBook Charge Limit",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Jorge Luis Borrayo De Anda",
   "license": "MIT",
   "description": "Native battery charge limit management for ASUS VivoBook laptops on Omarchy Linux, integrated into the original Power popup.",

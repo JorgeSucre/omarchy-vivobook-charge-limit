@@ -56,7 +56,7 @@ function viewState(status, live) {
   var v = {
     mode: "hidden",
     limit: intOrNull(s.limit),            // actual hardware threshold
-    configured: intOrNull(s.configured),  // saved in /etc/charge-limit.conf
+    configured: intOrNull(s.configured),  // saved in /etc/vivobook-charge-limit.conf
     enabled: s.enabled !== "no",
     configState: s.config === "present" || s.config === "invalid" ? s.config : "missing",
     boot: s.boot || "disabled",
@@ -92,7 +92,8 @@ function viewState(status, live) {
   v.chargeState = chargeState(l.onBattery === true, v.limit, v.capacity, s.status)
   v.aboveLimit = v.chargeState === "paused" || v.chargeState === "draining"
 
-  if (v.mode === "configInvalid") v.warning = "warn.configInvalid"
+  if (s.pending === "yes") v.warning = "warn.pending"
+  else if (v.mode === "configInvalid") v.warning = "warn.configInvalid"
   else if (v.boot === "failed" || v.resume === "failed") v.warning = "warn.serviceFailed"
   else if (v.boot !== "enabled" || v.resume !== "enabled") v.warning = "warn.serviceDisabled"
   else if (v.mismatch) v.warning = "warn.mismatch"

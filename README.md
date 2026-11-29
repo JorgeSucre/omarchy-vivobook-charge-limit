@@ -73,19 +73,21 @@ controls. Reports from other models are welcome.
  ChargeLimitSection.qml ──(status: on open, UPower change, after Apply)──▶ bin/charge-limit status
         │  ChargeLimitModel.js (pure logic, node-tested)                      │ reads sysfs, config
         │                                                                     │ (helper check), systemctl
-        └──(Apply / preset)──▶ bin/charge-limit set N ──▶ pkexec ──▶ charge-limit-helper (root)
+        └──(Apply / preset)──▶ bin/charge-limit set N ──▶ pkexec ──▶ vivobook-charge-limit-helper (root)
                                                           polkit      write → read back → save config
- charge-limit.service (boot, waits ≤30 s) / charge-limit-resume.service ──▶ charge-limit-helper apply
+ vivobook-charge-limit.service (boot, waits ≤30 s) / vivobook-charge-limit-resume.service ──▶ helper apply
 ```
 
 | Part | Where it goes | Runs as |
 |---|---|---|
 | `Panel.qml` (= upstream Power popup + 1 insertion), `Model.js` (upstream, unchanged) | plugin folder | you |
 | `ChargeLimitSection.qml`, `ChargeLimitModel.js`, `i18n/en.json`, CLI `bin/charge-limit` | plugin folder | you |
-| `system/charge-limit-helper`: the only privileged code | `/usr/local/libexec/charge-limit/` | root (pkexec / systemd) |
-| Config `ENABLED=yes|no`, `LIMIT=50-100` | `/etc/charge-limit.conf` | read by all, written by the helper |
-| `charge-limit.service`: applies the config at boot | `/etc/systemd/system/` | root |
-| `charge-limit-resume.service`: re-applies after suspend/hibernate | `/etc/systemd/system/` | root |
+| `system/vivobook-charge-limit-helper`: the only privileged code | `/usr/local/libexec/vivobook-charge-limit/` | root (pkexec / systemd) |
+| `system/install.sh` (also the uninstaller's engine), `uninstall.sh`, `legacy.sha256` | `/usr/local/libexec/vivobook-charge-limit/` | root, only when you run them |
+| Config `ENABLED=yes|no`, `LIMIT=50-100` | `/etc/vivobook-charge-limit.conf` | read by all, written by the helper |
+| `vivobook-charge-limit.service`: applies the config at boot | `/etc/systemd/system/` | root |
+| `vivobook-charge-limit-resume.service`: re-applies after suspend/hibernate | `/etc/systemd/system/` | root |
+| Install record: every file and link installed, with its sha256, mode and owner | `/var/lib/vivobook-charge-limit/install-state` | written by the installer |
 | polkit action `io.github.jorgesucre.vivobook-charge-limit.set` | `/usr/share/polkit-1/actions/` | — |
 | optional rule (only with `--passwordless`): `wheel` users change it without a password | `/etc/polkit-1/rules.d/50-io.github.jorgesucre.vivobook-charge-limit.rules` | — |
 
@@ -159,12 +161,10 @@ popup that has no charge limit.
    sudo ./system/install.sh                   # default limit 80%; each change asks for a password
    sudo ./system/install.sh --limit 60        # other starting limit (new installs only)
    sudo ./system/install.sh --passwordless    # opt in: wheel users change it without a password
+   sudo ./system/install.sh --migrate         # replace the backend of v1.0.0 or assem.charge-limit
    ```
-   It first looks for other tools that set the threshold (asusd/asusctl, TLP thresholds, UPower's
-   charge threshold, other units, tmpfiles or udev rules that write it) and stops if it finds any.
-   Disable or remove them, or pass `--ignore-conflicts` if you are sure. Nothing is disabled for you.
-   The install is a transaction: if any step fails, every file and the unit state go back to how they
-   were, and the battery threshold is not touched. Re-running it upgrades and keeps your config.
+   See [Install safety](#install-safety) for what it checks and when it refuses.
+   Re-running it upgrades and keeps your config.
 
 3. Enable it, which switches the Power widget to it:
    ```bash
@@ -186,13 +186,104 @@ Verify: click the battery icon. The popup is the usual one, with a *Charge limit
 ```bash
 omarchy plugin disable io.github.jorgesucre.vivobook-charge-limit   # puts Omarchy's own Power widget back
 omarchy plugin remove io.github.jorgesucre.vivobook-charge-limit    # deletes the plugin folder
-sudo /usr/local/libexec/charge-limit/uninstall.sh         # remove the backend, back to 100%
-#   --keep-limit: leave the threshold; --keep-config: keep /etc/charge-limit.conf
+sudo /usr/local/libexec/vivobook-charge-limit/uninstall.sh   # remove the backend, back to 100%
+#   --keep-limit: leave the threshold; --keep-config: keep /etc/vivobook-charge-limit.conf
+#   --keep-modified: proceed even if installed files were changed since (they are kept)
 ```
 
 Disabling the plugin only changes the bar; the backend keeps applying the limit until you uninstall it.
-Uninstall writes 100% back, disables both services and deletes every installed file, including
-`/etc/charge-limit.conf` (unless `--keep-config`). Nothing is stored in the BIOS by this plugin.
+
+**Uninstall resets the charge threshold to 100%** (normal, full charging), whatever it was before you
+installed the plugin. It does not remember or restore an earlier value. Pass `--keep-limit` to leave
+the threshold as it is; it then stays until the next reboot or until something else changes it.
+
+**Uninstalling 1.1.0 does not bring back an earlier backend.** If you installed 1.1.0 with
+`--migrate`, the backend of v1.0.0 (or of `assem.charge-limit`) was removed in that step, and
+`uninstall.sh` will not reinstall it. To go back, reinstall that release yourself after uninstalling.
+Your old setting lives on only in `/etc/vivobook-charge-limit.conf` (kept with `--keep-config`).
+
+Uninstall removes exactly what the install record lists, if it is unchanged: the
+units and their enablement links, the helper, the polkit files, the config (unless `--keep-config`) and
+the directories the installer created. A file changed after installation (edited, re-permissioned,
+replaced by a mask) stops the uninstall with nothing changed, unless you pass `--keep-modified`, which
+leaves those files in place and lists them. Drop-ins you added for the units are never touched.
+A config that was already there before the install (for example one kept with `--keep-config`) is
+used, but not recorded as installed, so a later uninstall leaves it and says so.
+Nothing is stored in the BIOS by this plugin.
+
+Uninstall reports the threshold honestly: it says "charges to 100% again" only after the helper
+wrote and read back 100. If the helper was changed after installation (`--keep-modified`), it is not
+run as root, so the threshold is not reset; uninstall then says so and exits 1, as it does when the
+reset fails. The reset happens inside the transaction: if the uninstall then fails or is interrupted,
+the configured limit is reapplied, and you are told if that did not work.
+
+## Install safety
+
+The backend uses only names of its own: `vivobook-charge-limit.service`,
+`vivobook-charge-limit-resume.service`, `/usr/local/libexec/vivobook-charge-limit/`,
+`/etc/vivobook-charge-limit.conf`, `/var/lib/vivobook-charge-limit/` and the
+`io.github.jorgesucre.vivobook-charge-limit` polkit files. Before it changes anything, the installer
+stops (exit 3, nothing changed) if it finds any of these that it did not install:
+
+- a unit file, symlink or mask (`-> /dev/null`, also runtime masks in `/run`) with one of the unit
+  names, in any directory systemd loads units from (`systemd-analyze unit-paths`, including
+  `system.control`, `system.attached`, `transient` and the generator directories);
+- a drop-in directory for those units, including prefix drop-ins such as `vivobook-.service.d`;
+- an enablement link (`*.wants/`, `*.requires/`, `*.upholds/`) with one of the unit names, in any of
+  those directories;
+- during an upgrade, a polkit rule at the plugin's path that is not in the install record, even one
+  identical to a released file (a released file is accepted only when migrating, with `--migrate`);
+- anything at the libexec, config, polkit or state paths, including an empty directory;
+- a parent directory of any installed path (such as `/usr/local/libexec`, `/etc/systemd/system` or
+  the `*.target.wants` directories that hold its links) that is not root-owned or is writable by group or others: whoever can write there could swap the
+  helper that polkit runs as root;
+- another tool that sets the threshold (asusd/asusctl, TLP thresholds, UPower's charge threshold,
+  other units, tmpfiles or udev rules that write it). Only this check can be skipped, with
+  `--ignore-conflicts`; it never allows overwriting a file.
+
+There is no option to install over files that are not the plugin's. It never runs `systemctl enable`,
+`disable`, `mask` or `unmask`: it creates the exact `[Install]` links itself, records them, and checks
+that systemd reports both units as enabled before it commits.
+
+**Ownership record.** `/var/lib/vivobook-charge-limit/install-state` lists every file (with sha256,
+mode and owner), link and directory the installer created. An upgrade replaces only files that still
+match the record, and refuses if one was changed (restore it, or uninstall with `--keep-modified`).
+
+**The state directory must be provably the installer's own.** `/var/lib/vivobook-charge-limit`, and
+the `.vivobook-charge-limit.new` / `.old` names it uses while it is created or deleted, each carry an
+`owner` file with a random id that the install record and the journal repeat. A directory is used or
+removed only if that id matches everywhere and its entries, modes and owner (root) are exactly what
+the installer makes. Anything else, including an empty directory, stops the install, upgrade and
+uninstall with nothing adopted or deleted.
+
+**Transactions and recovery.** Each install, upgrade, migration and uninstall writes a journal and
+backups to `/var/lib/vivobook-charge-limit/txn`. Every step is journaled and synced before it is
+made. If a step fails, or the run gets INT/TERM/HUP, everything is undone at once; once the change
+has committed, an interruption completes it instead. If the run is
+killed outright (SIGKILL, power loss), the next run of `install.sh` or `uninstall.sh` (or
+`install.sh --recover`) finishes the change if it had committed, or undoes it otherwise. Until then
+the popup warns that an install was interrupted.
+
+Before it acts on a journal, recovery reads it once and checks all of it, then acts on exactly what
+it checked: no NUL or other control bytes, every line complete and in one exact form, and each
+operation only on its own paths (an install creates, replaces and removes different things than an
+uninstall; old-release links are removable only if the same journal declared them first, by their
+systemd unit name, escapes such as `\x2d` included). To undo, every backup must exist and be what
+was there: a regular file, or a link to the exact target it had. A journal that fails any check
+(torn, edited, or not the installer's) is neither undone nor completed, not even in part: the run
+stops with exit 3 and keeps the journal and backups in `txn/` for you to inspect.
+
+Exit codes: 0 done; 1 failed and rolled back, interrupted, or not installed, and for an uninstall
+also "removed, but the threshold could not be put back to 100%" (the message says why); 2 usage;
+3 refused, nothing changed.
+
+**Migration from earlier releases** (v1.0.0, and the `assem.charge-limit` plugin's backend), which
+used `charge-limit.service` and `/etc/charge-limit.conf`. The installer replaces them only with
+`--migrate`, and only if every old file matches a released version byte for byte (`system/legacy.sha256`,
+generated from the git history by `tools/legacy-hashes.sh`) with its original mode and owner, the old
+links point to the old units, and no drop-in or second copy of the old units exists. If anything
+cannot be verified it stops with nothing changed. The old setting (`ENABLED`, `LIMIT`) is carried over.
+After migration the old plugin's popup can no longer change the limit, so switch plugins first.
 
 ## Hardening
 
@@ -203,12 +294,31 @@ Both units run with `ProtectSystem=strict`, `ProtectHome`, `PrivateNetwork`, `Pr
 (`systemd-analyze security`: 3.8). `ProtectKernelTunables` is deliberately absent: it makes `/sys`
 read-only. `CapabilityBoundingSet=` would likely work (the threshold file is root-owned 0644 and the
 power-supply driver checks no capability), but it is untested on hardware; to try it, add it with
-`systemctl edit charge-limit.service` and check `journalctl -u charge-limit` after a reboot.
+`systemctl edit vivobook-charge-limit.service` and check `journalctl -u vivobook-charge-limit` after a reboot.
+The installer leaves such drop-ins alone, and an upgrade or uninstall does not remove them.
 
 ## Tests
 
 ```bash
-tests/run.sh    # backend + popup integration + node model tests; offline, as a normal user: fake sysfs, fake systemctl, fake firmware; never touches /sys, /etc or systemd
+tests/run.sh    # backend + installer + popup integration + node model tests
+```
+
+Offline, as a normal user, in a temporary fake root: fake sysfs, a fake firmware, and `systemctl
+--root=<fake root>` for unit-file state (it reads only that tree). It never touches the real `/sys`,
+`/etc` or systemd. It covers every conflict above, failures at every installer step, SIGTERM, a
+SIGKILL at every checkpoint of install, upgrade, migration, uninstall and recovery itself, and checks
+that refused or rolled-back runs leave the tree identical byte for byte.
+
+`tests/root-run.sh` (also run by `tests/run.sh`) repeats the ownership checks as uid 0 with the
+installer in its real mode: real `chown`/`chmod`, owner, group and mode changes, files replaced by
+symlinks and back, pre-existing state directories, other users' files at our paths, unsafe parent
+directories, rollback restoring owners, and migration. It runs inside a user namespace (uid 0 there
+is your user; other owners come from your `/etc/subuid` range) and a chroot with empty `/etc`,
+`/var/lib`, `/usr/local` and polkit directories, so the host is never written. It needs `unshare`,
+`newuidmap` and a subuid range, and skips itself otherwise.
+
+```bash
+tools/legacy-hashes.sh --check   # system/legacy.sha256 still matches the git history
 ```
 
 ## License

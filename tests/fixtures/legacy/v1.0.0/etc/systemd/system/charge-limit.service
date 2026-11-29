@@ -1,0 +1,39 @@
+[Unit]
+Description=Apply the battery charge limit from /etc/charge-limit.conf
+Documentation=file:///etc/charge-limit.conf
+After=sysinit.target
+ConditionPathExists=/etc/charge-limit.conf
+
+[Service]
+Type=oneshot
+# --wait: the ASUS WMI driver can add the threshold after this unit starts
+# (about 1 s after sysinit.target on the X1404VA). The helper polls for the
+# interface only, for at most 30 s, then fails with exit 3. Config (6),
+# permission (4) and firmware (5) errors fail immediately.
+ExecStart=/usr/local/libexec/charge-limit/charge-limit-helper apply --wait
+TimeoutStartSec=60
+# Hardening. Not ProtectKernelTunables: it makes /sys read-only and the
+# helper must write charge_control_end_threshold. CapabilityBoundingSet= is
+# left out until verified on hardware (see README, "Hardening").
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=none
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

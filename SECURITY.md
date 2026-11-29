@@ -28,9 +28,13 @@
   parent directory of an installed path is not root-owned or is group/world-writable (whoever could write there
   could replace the root helper), and they use or delete `/var/lib/vivobook-charge-limit` (and its `.new`/`.old`
   names) only if its `owner` id, record, journal, entries, modes and owner all match; never because it is empty.
+  Recovery reads the journal once and replays exactly what it validated: no control bytes, one exact form per line,
+  per-operation path lists (old-release links only if declared in the same journal), and backups that exist and
+  match what was there. Otherwise it stops (exit 3) and keeps the evidence. A committed change is always completed, never undone.
   See the README, "Install safety".
 - **Uninstall** resets the threshold to 100% (not to the value from before installation) unless `--keep-limit`, and
-  never reinstalls a backend that `--migrate` replaced.
+  never reinstalls a backend that `--migrate` replaced. It never runs a helper that changed after installation; it
+  then reports that the threshold was not reset and exits 1.
 - **Migration from earlier releases** (v1.0.0 and the `assem.charge-limit` backend, which used `charge-limit.service`,
   `/usr/local/libexec/charge-limit/`, `/etc/charge-limit.conf` and the polkit action `org.omarchy.charge-limit.set`
   or a v1.0.0 policy bound to the old helper): only with `--migrate`, and only if every old file matches a released
@@ -41,7 +45,9 @@
   CLI and again in the helper.
 - **`bin/charge-limit setup`** (CLI only) runs `pkexec /bin/bash <plugin>/system/install.sh` with an admin password.
   That script lives in your plugin folder, so anyone who can write to it can change what setup runs as root.
-  Prefer `sudo ./system/install.sh` from a checkout you trust.
+  Setup refuses (exit 3, before asking for a password) if `system/` or any file in it is a symlink, belongs to
+  someone other than you or root, or is writable by group or others. That does not protect against code already
+  running as your user. Prefer `sudo ./system/install.sh` from a checkout you trust.
 - **systemd units** (`vivobook-charge-limit.service`, `vivobook-charge-limit-resume.service`) run only
   `vivobook-charge-limit-helper apply --wait` (bounded to 30 s), hardened as listed in the README
   (`systemd-analyze security` 3.8). The installer refuses to proceed if another tool writes the threshold; it never

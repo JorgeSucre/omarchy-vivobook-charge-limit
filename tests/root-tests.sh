@@ -63,7 +63,14 @@ modified() {  # name path mutation
   check "  ...identical" test "$(snap)" = "$before"
   check "$name: uninstall refused (3)" rc 3 U
   check "  ...identical, limit still 80" eval 'test "$(snap)" = "$before" && test "$(thr)" = 80'
-  check "$name: uninstall --keep-modified" rc 0 U --keep-modified
+  # A changed helper is never run as root, so the threshold cannot be reset:
+  # uninstall then says so and exits 1 (L2). Any other change: exit 0, reset.
+  if [[ $path == */vivobook-charge-limit-helper ]]; then
+    check "$name: uninstall --keep-modified -> 1 (limit not reset, and it says so)" \
+      eval 'out=$(U --keep-modified 2>&1); test $? = 1 && grep -q "NOT reset to 100%" <<<"$out" && ! grep -qx "Charge limit removed." <<<"$out" && test "$(thr)" = 80'
+  else
+    check "$name: uninstall --keep-modified" rc 0 U --keep-modified
+  fi
   check "  ...that path kept exactly (type, owner, mode, size)" test "$(stat -c '%F %u:%g %a %s' -- "$path" 2>/dev/null)" = "$meta"
   check "  ...install record gone" test ! -e "$STATE"
 }
@@ -170,6 +177,23 @@ fresh; I >/dev/null 2>&1; echo mine >"$P/notes"; chown 1000:1000 "$P/notes"
 check "an alice-owned file added to our directory survives uninstall, with the directory" \
   eval 'U >/dev/null 2>&1 && [[ $(owner_of "$P/notes") == "1000:1000 644" && -d $P ]]'
 
+echo "root: final audit fixes (I6, L1)"
+for w in multi-user suspend hybrid-sleep; do
+  fresh; mkdir -p "$E/$w.target.wants"; chown 1000:1000 "$E/$w.target.wants"
+  refused "I6 alice-owned $E/$w.target.wants (she could swap our enablement link)"
+done
+fresh; mkdir -p "$E/suspend.target.wants"; chmod 777 "$E/suspend.target.wants"
+refused "I6 world-writable $E/suspend.target.wants"
+fresh; mkdir -p "$E/suspend.target.wants"; chown 0:1000 "$E/suspend.target.wants"; chmod 755 "$E/suspend.target.wants"
+check "I6 a root-owned, not group-writable .wants directory with another group is fine" rc 0 I
+fresh; I >/dev/null 2>&1; chown 1000 "$E/multi-user.target.wants"; before=$(snap)
+check "I6 .wants directory chown alice after install: upgrade refused (3)" rc 3 I
+check "  ...identical" test "$(snap)" = "$before"
+fresh; I >/dev/null 2>&1; mkdir -p /etc/polkit-1/rules.d
+cp /src/system/50-io.github.jorgesucre.vivobook-charge-limit.rules /etc/polkit-1/rules.d/; chmod 644 /etc/polkit-1/rules.d/*; before=$(snap)
+check "L1 upgrade with a root-owned, released, unrecorded rule: refused (3)" rc 3 I
+check "  ...rule kept, identical" test "$(snap)" = "$before"
+
 echo "root: rollback restores owners and modes"
 fresh; before=$(snap); touch /tmp/fail-reload
 check "install with a failing daemon-reload -> 1" rc 1 I
@@ -199,6 +223,11 @@ legacy() {
 fresh; legacy assem
 check "root-owned assem backend migrates with --migrate" rc 0 I --migrate
 check "  ...setting carried over (60), files root-owned" eval '[[ $(thr) == 60 && $(stat -c %u:%g "$CONF") == 0:0 ]] && ! ls /etc/charge-limit.conf "$E"/charge-limit* >/dev/null 2>&1'
+fresh; legacy v1.0.0; mkdir -p "$E/foo\x2dbar.target.wants"; ln -s /etc/systemd/system/charge-limit.service "$E/foo\x2dbar.target.wants/charge-limit.service"; before=$(snap); touch /tmp/fail-reload
+check "R1 migration with an old link in an escaped target, failing at daemon-reload -> 1" rc 1 I --migrate
+check "  ...old backend restored exactly (owners included), no journal" eval 'test "$(snap)" = "$before" && test ! -e "$SD/txn"'
+rm -f /tmp/fail-reload
+check "  ...then the same migration succeeds and removes that link" eval 'I --migrate >/dev/null 2>&1 && test ! -e "$E/foo\x2dbar.target.wants/charge-limit.service"'
 fresh; legacy v1.0.0; chown 1000 /usr/local/libexec/charge-limit/charge-limit-helper
 refused "old helper owned by alice" --migrate
 fresh; legacy v1.0.0; chmod 664 "$E/charge-limit.service"

@@ -207,7 +207,15 @@ units and their enablement links, the helper, the polkit files, the config (unle
 the directories the installer created. A file changed after installation (edited, re-permissioned,
 replaced by a mask) stops the uninstall with nothing changed, unless you pass `--keep-modified`, which
 leaves those files in place and lists them. Drop-ins you added for the units are never touched.
+A config that was already there before the install (for example one kept with `--keep-config`) is
+used, but not recorded as installed, so a later uninstall leaves it and says so.
 Nothing is stored in the BIOS by this plugin.
+
+Uninstall reports the threshold honestly: it says "charges to 100% again" only after the helper
+wrote and read back 100. If the helper was changed after installation (`--keep-modified`), it is not
+run as root, so the threshold is not reset; uninstall then says so and exits 1, as it does when the
+reset fails. The reset happens inside the transaction: if the uninstall then fails or is interrupted,
+the configured limit is reapplied, and you are told if that did not work.
 
 ## Install safety
 
@@ -218,12 +226,16 @@ The backend uses only names of its own: `vivobook-charge-limit.service`,
 stops (exit 3, nothing changed) if it finds any of these that it did not install:
 
 - a unit file, symlink or mask (`-> /dev/null`, also runtime masks in `/run`) with one of the unit
-  names, in any directory systemd loads units from;
+  names, in any directory systemd loads units from (`systemd-analyze unit-paths`, including
+  `system.control`, `system.attached`, `transient` and the generator directories);
 - a drop-in directory for those units, including prefix drop-ins such as `vivobook-.service.d`;
-- an enablement link (`*.wants/`, `*.requires/`, `*.upholds/`) with one of the unit names;
+- an enablement link (`*.wants/`, `*.requires/`, `*.upholds/`) with one of the unit names, in any of
+  those directories;
+- during an upgrade, a polkit rule at the plugin's path that is not in the install record, even one
+  identical to a released file (a released file is accepted only when migrating, with `--migrate`);
 - anything at the libexec, config, polkit or state paths, including an empty directory;
-- a parent directory of any installed path (such as `/usr/local/libexec` or `/etc/systemd/system`)
-  that is not root-owned or is writable by group or others: whoever can write there could swap the
+- a parent directory of any installed path (such as `/usr/local/libexec`, `/etc/systemd/system` or
+  the `*.target.wants` directories that hold its links) that is not root-owned or is writable by group or others: whoever can write there could swap the
   helper that polkit runs as root;
 - another tool that sets the threshold (asusd/asusctl, TLP thresholds, UPower's charge threshold,
   other units, tmpfiles or udev rules that write it). Only this check can be skipped, with
@@ -246,10 +258,24 @@ uninstall with nothing adopted or deleted.
 
 **Transactions and recovery.** Each install, upgrade, migration and uninstall writes a journal and
 backups to `/var/lib/vivobook-charge-limit/txn`. Every step is journaled and synced before it is
-made. If a step fails, or the run gets INT/TERM/HUP, everything is undone at once. If the run is
+made. If a step fails, or the run gets INT/TERM/HUP, everything is undone at once; once the change
+has committed, an interruption completes it instead. If the run is
 killed outright (SIGKILL, power loss), the next run of `install.sh` or `uninstall.sh` (or
 `install.sh --recover`) finishes the change if it had committed, or undoes it otherwise. Until then
 the popup warns that an install was interrupted.
+
+Before it acts on a journal, recovery reads it once and checks all of it, then acts on exactly what
+it checked: no NUL or other control bytes, every line complete and in one exact form, and each
+operation only on its own paths (an install creates, replaces and removes different things than an
+uninstall; old-release links are removable only if the same journal declared them first, by their
+systemd unit name, escapes such as `\x2d` included). To undo, every backup must exist and be what
+was there: a regular file, or a link to the exact target it had. A journal that fails any check
+(torn, edited, or not the installer's) is neither undone nor completed, not even in part: the run
+stops with exit 3 and keeps the journal and backups in `txn/` for you to inspect.
+
+Exit codes: 0 done; 1 failed and rolled back, interrupted, or not installed, and for an uninstall
+also "removed, but the threshold could not be put back to 100%" (the message says why); 2 usage;
+3 refused, nothing changed.
 
 **Migration from earlier releases** (v1.0.0, and the `assem.charge-limit` plugin's backend), which
 used `charge-limit.service` and `/etc/charge-limit.conf`. The installer replaces them only with

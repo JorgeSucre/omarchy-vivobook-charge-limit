@@ -158,7 +158,26 @@ cmd_set() {
   "$PKEXEC" "$HELPER" set "$((10#$value))"
 }
 
+# setup runs the installer from the plugin folder as root. Whoever can change
+# those files chooses what root runs, so refuse unless the plugin folder,
+# system/ and every file in it belong to you (or root), are not symlinks and
+# are not writable by group or others. (The plugin folder too: whoever can
+# write there can rename system/ away and put another one in its place.)
+setup_source_ok() {
+  local f o m me
+  me=$(id -u)
+  for f in "$(dirname "$SYSTEM_DIR")" "$SYSTEM_DIR" "$SYSTEM_DIR"/*; do
+    [[ -L $f ]] && { echo "$f is a symlink; refusing to run the installer as root." >&2; return 1; }
+    o=$(stat -c %u -- "$f") m=$(stat -c %a -- "$f") || return 1
+    if [[ $o != 0 && $o != "$me" ]] || ((8#$m & 8#022)); then
+      echo "$f is owned by uid $o with mode $m: another user could change what runs as root. Fix its owner or mode first." >&2
+      return 1
+    fi
+  done
+}
+
 cmd_setup() {
+  setup_source_ok || return 3
   # pkexec shows Omarchy's graphical password prompt, so this works from the bar.
   "$PKEXEC" /bin/bash "$SYSTEM_DIR/install.sh"
 }

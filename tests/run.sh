@@ -490,7 +490,7 @@ check "  ...tree identical" test "$(snap)" = "$before"
 check "uninstall refuses too (3)" rc 3 U
 check "  ...tree identical" test "$(snap)" = "$before"
 fresh; printf '%s\nENABLED=no\nLIMIT=65\n' "$NEWHDR" >"$R/etc/vivobook-charge-limit.conf"
-check "S6b our own config (left by --keep-config) is adopted" rc 0 I
+check "S6b our own config (left by --keep-config) is used (not adopted: see I3)" rc 0 I
 check "  ...its values are kept" conf_is "ENABLED=no LIMIT=65 "
 fresh; printf 'ENABLED=yes\nLIMIT=70\n' >"$R/etc/charge-limit.conf"; sum=$(sha256sum <"$R/etc/charge-limit.conf")
 check "an unrelated /etc/charge-limit.conf (no old backend) is not touched" \
@@ -664,7 +664,7 @@ fresh; I >/dev/null 2>&1
 check "uninstall --keep-limit --keep-config" rc 0 U --keep-limit --keep-config
 check "  ...threshold kept at 80" test "$(thr)" = 80
 check "  ...config kept" conf_is "ENABLED=yes LIMIT=80 "
-check "reinstall adopts the kept config" rc 0 I --limit 60
+check "reinstall uses the kept config" rc 0 I --limit 60
 check "  ...config still 80" conf_is "ENABLED=yes LIMIT=80 "
 fresh; I >/dev/null 2>&1; echo '# edited' >>"$R/$E/$U1"; before=$(snap)
 check "uninstall refuses when an installed unit was edited (3)" rc 3 U
@@ -687,7 +687,7 @@ check "uninstall keeps a file it did not install (and its directory)" eval 'U >/
 fresh; I >/dev/null 2>&1; chmod 444 "$B/charge_control_end_threshold"
 check "uninstall reports a failed reset (1) but still removes files" rc 1 U
 check "  ...files removed" test ! -e "$R/$E/$U1"
-for st in links files config dirs reload commit; do
+for st in reset links files config dirs reload commit; do
   fresh; I >/dev/null 2>&1; H set 70 >/dev/null 2>&1; before=$(snap)
   check "uninstall failing at '$st' -> 1" rc 1 failrun "$st" "$R$P/uninstall.sh"
   check "  ...tree identical byte for byte" test "$(snap)" = "$before"
@@ -765,6 +765,382 @@ while ((n < 400)); do
 done
 check "migration killed at each of $((n - 1)) checkpoints: recovery gives the old or the migrated backend" test "$bad" = 0
 check "  ...both outcomes seen (undone $rolled, completed $finished)" test "$rolled" -gt 0 -a "$finished" -gt 0
+
+echo "final audit fixes (L1-L5, I1-I6)"
+RULEP=/etc/polkit-1/rules.d/50-io.github.jorgesucre.vivobook-charge-limit.rules
+SD=$R/var/lib/vivobook-charge-limit
+termrun() { env CHARGE_LIMIT_TEST_TERM_AT="$1" CHARGE_LIMIT_TEST_ROOT="$R" CHARGE_LIMIT_TEST_SYSTEMCTL="$MOCK_SC" "${@:2}" >/dev/null 2>&1; }
+Uerr() { CHARGE_LIMIT_TEST_ROOT=$R CHARGE_LIMIT_TEST_SYSTEMCTL=$MOCK_SC "$R$P/uninstall.sh" "$@" 2>&1; }
+
+# L1: during an upgrade, a rule at our path that is not in the record is never ours.
+for pw in "" --passwordless; do
+  fresh; I >/dev/null 2>&1; mkdir -p "$R/etc/polkit-1/rules.d"
+  cp "$REPO/system/50-io.github.jorgesucre.vivobook-charge-limit.rules" "$R$RULEP"; chmod 644 "$R$RULEP"; before=$(snap)
+  check "L1 upgrade ${pw:-(no options)} with an unrecorded, byte-identical rule -> refused (3)" rc 3 I $pw
+  check "  ...rule kept, tree identical" eval 'test -f "$R$RULEP" && test "$(snap)" = "$before"'
+done
+fresh; I >/dev/null 2>&1; mkdir -p "$R/etc/polkit-1/rules.d"; echo '// admin' >"$R$RULEP"; before=$(snap)
+check "L1 upgrade with an administrator's own rule at our path -> refused (3), tree identical" \
+  eval 'rc 3 I && test "$(snap)" = "$before"'
+fresh; I --passwordless >/dev/null 2>&1
+check "L1 positive: our recorded rule is still removed by an upgrade without --passwordless" \
+  eval 'I >/dev/null 2>&1 && test ! -e "$R$RULEP"'
+fresh; legacy v1.0.0
+check "L1 positive: migration (--migrate) still replaces the released v1.0.0 rule" \
+  eval 'I --migrate >/dev/null 2>&1 && test ! -e "$R$RULEP" && old_gone'
+fresh; legacy v1.0.0
+check "L1 migration path still needs --migrate (3)" rc 3 I
+
+# L2: the success message matches the real state of the threshold.
+fresh; I --limit 60 >/dev/null 2>&1; echo '# admin tweak' >>"$R$P/vivobook-charge-limit-helper"
+out=$(Uerr --keep-modified); r=$?
+check "L2 --keep-modified with a changed helper -> 1" test "$r" = 1
+check "  ...says the threshold was NOT reset, no plain success line" \
+  eval 'grep -q "NOT reset to 100%" <<<"$out" && ! grep -qx "Charge limit removed." <<<"$out"'
+check "  ...threshold really still 60, changed helper kept" eval 'test "$(thr)" = 60 && grep -q "admin tweak" "$R$P/vivobook-charge-limit-helper"'
+fresh; I --limit 60 >/dev/null 2>&1; echo '# admin tweak' >>"$R$P/vivobook-charge-limit-helper"
+out=$(Uerr --keep-modified --keep-limit); r=$?
+check "L2 same with --keep-limit -> 0 and says the threshold was left as it is" \
+  eval 'test $r = 0 && grep -q "left as it is (--keep-limit)" <<<"$out" && test "$(thr)" = 60'
+fresh; I --limit 60 >/dev/null 2>&1; out=$(Uerr); r=$?
+check "L2 normal uninstall -> 0, says 100% again, and it is 100" \
+  eval 'test $r = 0 && grep -q "charges to 100% again" <<<"$out" && test "$(thr)" = 100'
+fresh; I --limit 60 >/dev/null 2>&1; chmod 444 "$B/charge_control_end_threshold"; out=$(Uerr); r=$?
+check "L2 failed reset -> 1, says it could NOT be reset, no success line" \
+  eval 'test $r = 1 && grep -q "could NOT be reset" <<<"$out" && ! grep -q "charges to 100% again" <<<"$out"'
+
+# L5: the reset is inside the transaction.
+fresh; I >/dev/null 2>&1; H set 70 >/dev/null 2>&1; before=$(snap)
+check "L5 uninstall failing at 'reset' -> 1, tree identical, limit 70" \
+  eval 'rc 1 failrun reset "$R$P/uninstall.sh" && test "$(snap)" = "$before" && test "$(thr)" = 70'
+n=1 bad=0 rolled=0 finished=0
+while ((n < 400)); do
+  fresh; I >/dev/null 2>&1; H set 70 >/dev/null 2>&1
+  termrun "$n" "$R$P/uninstall.sh"; r=$?
+  ((r == 0)) && break
+  if [[ -e $STATE ]]; then
+    [[ $(thr) == 70 ]] && notxn && rolled=$((rolled + 1)) || { bad=$((bad + 1)); echo "    TERM at $n: installed, threshold $(thr)"; }
+  else
+    [[ $(thr) == 100 ]] && finished=$((finished + 1)) || { bad=$((bad + 1)); echo "    TERM at $n: removed, threshold $(thr)"; }
+  fi
+  n=$((n + 1))
+done
+check "L5 uninstall SIGTERM at each of $((n - 1)) checkpoints: still installed => limit 70 reapplied; removed => 100" test "$bad" = 0
+check "  ...both outcomes seen (undone $rolled, completed $finished)" test "$rolled" -gt 0 -a "$finished" -gt 0
+fresh; I >/dev/null 2>&1; H set 70 >/dev/null 2>&1
+firmware <<'FW'
+#!/bin/bash
+[[ $2 == 100 ]] && chmod 444 "$1"
+exit 0
+FW
+out=$(CHARGE_LIMIT_TEST_FAIL_AT=links Uerr); r=$?
+check "L5 rollback whose reapply fails -> 1 and says the limit could NOT be reapplied" \
+  eval 'test $r = 1 && grep -q "could NOT be reapplied" <<<"$out" && test -e "$STATE"'
+rm -f "$R/firmware"
+fresh; I >/dev/null 2>&1; H set 70 >/dev/null 2>&1; killrun 2 "$R$P/uninstall.sh"
+chmod 444 "$B/charge_control_end_threshold"
+check "L5 recovery after a SIGKILL post-reset says when the limit cannot be reapplied" \
+  eval 'I --recover 2>&1 | grep -q "could not be reapplied after recovery"'
+chmod 644 "$B/charge_control_end_threshold"
+check "  ...and reapplies it when it can (70)" eval 'killrun 2 "$R$P/uninstall.sh"; I --recover >/dev/null 2>&1; test "$(thr)" = 70'
+
+# N1: SIGTERM (trap) after commit completes the change instead of undoing it.
+termloop() {  # name setup old-snap new-snap cmd...: every TERM (+ the next run) gives old or new
+  local name=$1 setup=$2 old=$3 new=$4 n=1 bad=0 a=0 b=0 s; shift 4
+  while ((n < 400)); do
+    eval "$setup"; termrun "$n" "$@"; r=$?
+    ((r == 0)) && break
+    I --recover >/dev/null 2>&1   # only leftovers of an interrupted start or cleanup
+    s=$(snap)
+    if [[ $s == "$old" ]]; then a=$((a + 1)); elif [[ $s == "$new" ]]; then b=$((b + 1))
+    else bad=$((bad + 1)); echo "    $name: TERM at $n: tree is neither"; fi
+    notxn || { bad=$((bad + 1)); echo "    $name: TERM at $n: journal left"; }
+    n=$((n + 1))
+  done
+  check "N1 $name: SIGTERM at each of $((n - 1)) checkpoints (then --recover) gives the old or the new tree" test "$bad" = 0
+  check "  ...both outcomes seen (undone $a, completed $b)" test "$a" -gt 0 -a "$b" -gt 0
+}
+fresh; o=$(snap); I >/dev/null 2>&1; nw=$(snap)
+termloop install 'fresh' "$o" "$nw" "$INSTALL"
+newsrc; fresh; I >/dev/null 2>&1; o=$(snap); IN >/dev/null 2>&1; nw=$(snap)
+termloop upgrade 'fresh; I >/dev/null 2>&1' "$o" "$nw" "$NEW/install.sh"
+fresh; legacy v1.0.0; o=$(snap); I --migrate >/dev/null 2>&1; nw=$(snap)
+termloop migration 'fresh; legacy v1.0.0' "$o" "$nw" "$INSTALL" --migrate
+fresh; I >/dev/null 2>&1; o=$(snap); U >/dev/null 2>&1; nw=$(snap)
+termloop uninstall 'fresh; I >/dev/null 2>&1' "$o" "$nw" "$R$P/uninstall.sh"
+fresh; I >/dev/null 2>&1; o=$(snap)
+check "N1 TERM right after an uninstall commit leaves no orphaned helper without a record" \
+  eval '(for n in $(seq 1 80); do fresh; I >/dev/null 2>&1; termrun $n "$R$P/uninstall.sh"; [[ -e $R$P/vivobook-charge-limit-helper && ! -e $STATE ]] && exit 1; done; exit 0)'
+
+# L3: a journal that is not entirely valid is never replayed or committed.
+journal() {  # body (printf format; ID is substituted): an interrupted txn with that journal
+  fresh; I >/dev/null 2>&1
+  local id; id=$(sed -n "s/^id\t//p" "$STATE")
+  mkdir -p "$SD/txn/b"; chmod 700 "$SD/txn" "$SD/txn/b"
+  printf "${1//ID/$id}" >"$SD/txn/journal"
+}
+badj() {  # name body [setup]
+  journal "$2"; [[ -n ${3:-} ]] && eval "$3"; local before; before=$(snap)
+  check "L3 $1 -> recovery refused (3)" rc 3 I --recover
+  check "  ...nothing undone or completed, journal and backups kept" test "$(snap)" = "$before"
+  check "  ...install and uninstall refuse too (3), tree identical" eval 'rc 3 I && rc 3 U && test "$(snap)" = "$before"'
+}
+badj "torn last line (no newline)" 'begin\tinstall\tID\nreplace\t/etc/vivobook-charge-limit.conf\t1' \
+  'echo OTHER >"$SD/txn/b/1"; echo ZERO >"$SD/txn/b/0"'
+badj "backup numbers out of order" 'begin\tinstall\tID\nreplace\t/etc/vivobook-charge-limit.conf\t1\n' \
+  'echo OTHER >"$SD/txn/b/1"'
+badj "a path the installer never writes (create)" 'begin\tinstall\tID\ncreate\t/etc/passwd\n' 'echo keep >"$R/etc/passwd"'
+badj "a path the installer never writes (remove)" 'begin\tinstall\tID\nremove\t/etc/shadow\t0\n' 'echo x >"$SD/txn/b/0"'
+badj "two allowed paths joined by a space" 'begin\tinstall\tID\ncreate\t/etc/vivobook-charge-limit.conf /etc/charge-limit.conf\n'
+badj "path traversal" 'begin\tinstall\tID\ncreate\t/etc/systemd/system/../../passwd\n'
+badj "a directory the installer never makes" 'begin\tinstall\tID\nmkdir\t/home\n'
+badj "unknown entry" 'begin\tinstall\tID\nchmod\t/etc/vivobook-charge-limit.conf\n'
+badj "extra field" 'begin\tinstall\tID\ncreate\t/etc/vivobook-charge-limit.conf\textra\n'
+badj "empty field" 'begin\tinstall\tID\nreplace\t/etc/vivobook-charge-limit.conf\t\n'
+badj "entry before begin" 'create\t/etc/vivobook-charge-limit.conf\nbegin\tinstall\tID\n'
+badj "two begins" 'begin\tinstall\tID\nbegin\tuninstall\tID\n'
+badj "entry after commit" 'begin\tinstall\tID\ncommit\ncreate\t/etc/vivobook-charge-limit.conf\n'
+badj "control character" 'begin\tinstall\tID\ncreate\t/etc/vivobook-charge-limit.conf\r\n'
+badj "a valid line followed by an invalid one (no partial replay)" \
+  'begin\tinstall\tID\ncreate\t/etc/vivobook-charge-limit.conf\ngarbage\n'
+check "  ...the valid line's file was not removed" test -f "$R/etc/vivobook-charge-limit.conf"
+journal 'begin\tinstall\tID\nreplace\t/etc/vivobook-charge-limit.conf\t0\ncreate\t/usr/local/libexec/vivobook-charge-limit/legacy.sha256\n'
+printf '%s\nENABLED=no\nLIMIT=55\n' "$NEWHDR" >"$SD/txn/b/0"
+check "L3 positive: a fully valid journal is still undone" \
+  eval 'I --recover >/dev/null 2>&1 && conf_is "ENABLED=no LIMIT=55 " && test ! -e "$R$P/legacy.sha256" && notxn'
+journal 'begin\tinstall\tID\noldlink\t/etc/systemd/system/multi-user.target.wants/charge-limit.service\nremove\t/etc/systemd/system/multi-user.target.wants/charge-limit.service\t0\nrmdir\t/usr/local/libexec/charge-limit\t755\t0\t0\ncommit\n'
+check "L3 positive: a committed migration journal (declared old link, old directory) is completed" rc 0 I --recover
+
+echo "final audit, third iteration (R1, L-a..L-e, N1 for INT/HUP)"
+OLDL=/etc/systemd/system/multi-user.target.wants/charge-limit.service
+ESCD='/etc/systemd/system/foo\x2dbar.target.wants'
+esc_legacy() { legacy v1.0.0; mkdir -p "$R$ESCD"; ln -s /etc/systemd/system/charge-limit.service "$R$ESCD/charge-limit.service"; }
+
+# R1: escaped target names, exactly the same set in scan_legacy and the journal.
+fresh; esc_legacy
+check "R1 migration with an old link in an escaped target (foo\\x2dbar.target.wants) succeeds" \
+  eval 'I --migrate >/dev/null 2>&1 && old_gone && test ! -e "$R$ESCD/charge-limit.service"'
+for st in migrate files polkit-rule config units reload verify commit; do
+  fresh; esc_legacy; before=$(snap)
+  check "R1 that migration failing at '$st' -> 1, old backend restored byte for byte, no journal" \
+    eval 'rc 1 failrun "$st" "$INSTALL" --migrate && test "$(snap)" = "$before" && notxn'
+done
+fresh; esc_legacy; before=$(snap); I --migrate >/dev/null 2>&1; complete=$(snap)
+n=1 bad=0 a=0 b=0
+while ((n < 400)); do
+  fresh; esc_legacy; killrun "$n" "$INSTALL" --migrate; r=$?
+  ((r == 0)) && break
+  I --recover >/dev/null 2>&1 || { bad=$((bad + 1)); echo "    escaped migration killed at $n: recovery refused"; }
+  s=$(snap); if [[ $s == "$before" ]]; then a=$((a + 1)); elif [[ $s == "$complete" ]]; then b=$((b + 1)); else bad=$((bad + 1)); echo "    escaped migration killed at $n: wrong tree"; fi
+  n=$((n + 1))
+done
+check "R1 escaped migration killed at each of $((n - 1)) checkpoints: recovery gives the old or the migrated backend" test "$bad" = 0
+check "  ...both outcomes seen (undone $a, completed $b)" test "$a" -gt 0 -a "$b" -gt 0
+fresh; legacy v1.0.0; mkdir -p "$R/etc/systemd/system/a b.target.wants"
+ln -s /etc/systemd/system/charge-limit.service "$R/etc/systemd/system/a b.target.wants/charge-limit.service"
+refused "R1 old link in a directory whose name is not a unit name (scan_legacy and the journal agree)" --migrate
+badj "R1 remove of an old link that was not declared" "begin\tinstall\tID\nremove\t$OLDL\t0\n" "ln -s /etc/systemd/system/charge-limit.service \"\$SD/txn/b/0\""
+badj "R1 oldlink declared in an uninstall" "begin\tuninstall\tID\noldlink\t$OLDL\n"
+badj "R1 oldlink declared twice" "begin\tinstall\tID\noldlink\t$OLDL\noldlink\t$OLDL\n"
+badj "R1 oldlink that is not an old-release link" "begin\tinstall\tID\noldlink\t/etc/systemd/system/multi-user.target.wants/sshd.service\n"
+# journal() takes a printf format: the backslash of \x2d is doubled to stay literal.
+journal "begin\tinstall\tID\noldlink\t${ESCD//\\/\\\\}/charge-limit.service\nremove\t${ESCD//\\/\\\\}/charge-limit.service\t0\n"
+check "  (the journal really holds the escaped name)" grep -qF 'foo\x2dbar.target.wants' "$SD/txn/journal"
+ln -s /etc/systemd/system/charge-limit.service "$SD/txn/b/0"
+check "R1 positive: a declared old link in an escaped target is restored" \
+  eval 'I --recover >/dev/null 2>&1 && test "$(readlink "$R$ESCD/charge-limit.service")" = /etc/systemd/system/charge-limit.service && notxn'
+
+badj "R1/L-b statedir (a new install) beside an existing install record" 'statedir\tID\nbegin\tinstall\tID\n'
+check "  ...installation and its record intact" eval 'test -e "$STATE" && test -x "$R$P/vivobook-charge-limit-helper"'
+badj "L-b statedir with an uninstall" 'statedir\tID\nbegin\tuninstall\tID\n' 'rm -f "$STATE"'
+
+# L-a: NUL and control bytes.
+badj "L-a NUL inside the kind" 'begin\tinstall\tID\ncr\0eate\t/etc/vivobook-charge-limit.conf\n'
+check "  ...the config is still there" test -f "$R/etc/vivobook-charge-limit.conf"
+badj "L-a NUL as the separator" 'begin\tinstall\tID\ncreate\0/etc/vivobook-charge-limit.conf\n'
+badj "L-a NUL at the end of a line" 'begin\tinstall\tID\ncreate\t/etc/vivobook-charge-limit.conf\0\n'
+for c in '\001' '\033' '\177' '\v' '\f'; do
+  badj "L-a control byte $c" "begin\tinstall\tID\ncreate\t/etc/vivobook-charge-limit.conf$c\n"
+done
+
+# L-b: each operation has its own paths.
+P2=/usr/local/libexec/vivobook-charge-limit
+badj "L-b uninstall creating a file" 'begin\tuninstall\tID\ncreate\t/etc/vivobook-charge-limit.conf\n'
+badj "L-b uninstall replacing a file" 'begin\tuninstall\tID\nreplace\t/etc/vivobook-charge-limit.conf\t0\n' 'echo x >"$SD/txn/b/0"'
+badj "L-b uninstall making a directory" "begin\tuninstall\tID\nmkdir\t$P2\n"
+badj "L-b uninstall removing an old-release file" 'begin\tuninstall\tID\nremove\t/etc/charge-limit.conf\t0\n' 'echo x >"$SD/txn/b/0"'
+badj "L-b install removing the installed helper" "begin\tinstall\tID\nremove\t$P2/vivobook-charge-limit-helper\t0\n" 'echo x >"$SD/txn/b/0"'
+badj "L-b install creating an old-release path" 'begin\tinstall\tID\ncreate\t/etc/charge-limit.conf\n' 'echo admin >"$R/etc/charge-limit.conf"'
+check "  ...that file kept" grep -qx admin "$R/etc/charge-limit.conf"
+badj "L-b install replacing an enablement link" "begin\tinstall\tID\nreplace\t/etc/systemd/system/multi-user.target.wants/$U1\t0\n" \
+  "ln -s /etc/systemd/system/$U1 \"\$SD/txn/b/0\""
+badj "L-b install removing one of our directories" "begin\tinstall\tID\nrmdir\t$P2\t755\t0\t0\n"
+badj "L-b uninstall removing the old libexec directory" 'begin\tuninstall\tID\nrmdir\t/usr/local/libexec/charge-limit\t755\t0\t0\n'
+badj "L-b the same path backed up twice" 'begin\tinstall\tID\nreplace\t/etc/vivobook-charge-limit.conf\t0\nreplace\t/etc/vivobook-charge-limit.conf\t1\n' \
+  'echo a >"$SD/txn/b/0"; echo b >"$SD/txn/b/1"'
+
+# L-c: backups must exist and be what was there.
+CF=/etc/vivobook-charge-limit.conf
+badj "L-c backup missing" "begin\tinstall\tID\nreplace\t$CF\t0\n"
+badj "L-c backup of a file is a symlink" "begin\tinstall\tID\nreplace\t$CF\t0\n" 'ln -s /etc/shadow "$SD/txn/b/0"'
+check "  ...config still a regular file" eval 'test -f "$R$CF" && test ! -L "$R$CF"'
+badj "L-c backup of a file is a directory" "begin\tinstall\tID\nreplace\t$CF\t0\n" 'mkdir "$SD/txn/b/0"'
+badj "L-c backup of a link is a regular file" "begin\tuninstall\tID\nremove\t/etc/systemd/system/multi-user.target.wants/$U1\t0\n" 'echo x >"$SD/txn/b/0"'
+badj "L-c backup of a link points elsewhere" "begin\tuninstall\tID\nremove\t/etc/systemd/system/multi-user.target.wants/$U1\t0\n" 'ln -s /opt/evil "$SD/txn/b/0"'
+badj "L-c unexpected file among the backups" "begin\tinstall\tID\nreplace\t$CF\t0\n" 'echo x >"$SD/txn/b/0"; echo y >"$SD/txn/b/notes"'
+badj "L-c a backup two numbers ahead" "begin\tinstall\tID\nreplace\t$CF\t0\n" 'echo x >"$SD/txn/b/0"; echo y >"$SD/txn/b/2"'
+journal "begin\tinstall\tID\nreplace\t$CF\t0\n"; printf '%s\nENABLED=no\nLIMIT=55\n' "$NEWHDR" >"$SD/txn/b/0"; echo inflight >"$SD/txn/b/1"
+check "L-c positive: the next backup number (copied just before its journal line) is accepted" \
+  eval 'I --recover >/dev/null 2>&1 && conf_is "ENABLED=no LIMIT=55 " && notxn'
+journal "begin\tuninstall\tID\nremove\t$CF\t0\ncommit\n"
+check "L-c positive: a committed journal whose backups are already deleted is completed" \
+  eval 'I --recover >/dev/null 2>&1 && test ! -e "$STATE" && notxn'
+# The rollback cleanup deletes the journal before the backups: killed in between,
+# the next run finds no journal needing backups.
+fresh; I >/dev/null 2>&1; H set 70 >/dev/null 2>&1; inst=$(snap)
+n=1 bad=0
+while ((n < 200)); do
+  fresh; I >/dev/null 2>&1; H set 70 >/dev/null 2>&1; failrun reload "$R$P/uninstall.sh"   # leaves nothing: rollback done
+  fresh; I >/dev/null 2>&1; H set 70 >/dev/null 2>&1
+  failkill() { env CHARGE_LIMIT_TEST_FAIL_AT=reload CHARGE_LIMIT_TEST_KILL_AT="$1" CHARGE_LIMIT_TEST_ROOT="$R" CHARGE_LIMIT_TEST_SYSTEMCTL="$MOCK_SC" "$R$P/uninstall.sh" >/dev/null 2>&1; }
+  failkill "$n" 2>/dev/null; r=$?
+  ((r == 1)) && break
+  I --recover >/dev/null 2>&1 || { bad=$((bad + 1)); echo "    rollback killed at $n: recovery refused"; }
+  [[ $(snap) == "$inst" ]] && notxn || { bad=$((bad + 1)); echo "    rollback killed at $n: wrong tree"; }
+  n=$((n + 1))
+done
+check "L-c a rollback killed at each of $((n - 1)) checkpoints (incl. its cleanup): the next run restores the tree" test "$bad" = 0
+
+# L-d: the journal is read once; validation and replay use the same lines.
+ljfuncs() { local f; for f in validate_journal replay_rollback finish_txn complete_committed abort recover; do
+  sed -n "/^$f() {/,/^}/p" "$INSTALL"; done | grep -vE "^[[:space:]]*#"; }
+check "L-d the functions that act on the journal never read the file (only load_journal \$J, or rm it)" \
+  eval '! ljfuncs | grep -E "\"\\\$J\"" | grep -vqE "load_journal \"\\\$J\"|rm -f -- \"\\\$J\""'
+check "  ...load_journal reads it into JL with a single mapfile" \
+  eval '[[ $(sed -n "/^load_journal() {/,/^}/p" "$INSTALL" | grep -c "mapfile -t JL") == 1 ]]'
+check "  ...replay_rollback runs only on a validated, uncommitted in-memory journal" \
+  eval 'sed -n "/^replay_rollback() {/,/^}/p" "$INSTALL" | grep -q "J_OK == yes && \\\$J_COMMITTED == no"'
+
+# L-e: a kept, foreign config does not block an upgrade that leaves it alone.
+fresh; I >/dev/null 2>&1; U --keep-config >/dev/null 2>&1; I >/dev/null 2>&1
+echo '# my note' >>"$R$CF"; sum=$(sha256sum <"$R$CF")
+out=$(I 2>&1); r=$?
+check "L-e upgrade with the kept config edited by hand -> 0, with a note" \
+  eval 'test $r = 0 && grep -q "not this installation.s and not in the plugin.s exact format" <<<"$out"'
+check "  ...config untouched, still not recorded" eval 'test "$(sha256sum <"$R$CF")" = "$sum" && ! grep -q "^conf" "$STATE"'
+check "  ...uninstall leaves it" eval 'U >/dev/null 2>&1 && test "$(sha256sum <"$R$CF")" = "$sum"'
+fresh; printf 'LIMIT=70\n' >"$R$CF"; chmod 644 "$R$CF"
+check "L-e a new install still refuses a config not in the plugin's format, and says why" \
+  eval 'I 2>&1 | grep -q "not exactly the three lines this plugin writes" && rc 3 I'
+check "L-e the old message is gone" eval '! grep -q "was not written by this plugin" "$INSTALL"'
+
+# Exit codes are documented for the partial uninstall.
+check "exit codes: install.sh and uninstall.sh document 'removed, but not back to 100%' (1)" \
+  eval 'grep -q "could not be put back to" "$INSTALL" && grep -q "could not be put back to 100%" "$REPO/system/uninstall.sh"'
+
+# N1 for SIGINT and SIGHUP too (SIGTERM above).
+sigrun() { env CHARGE_LIMIT_TEST_SIGNAL="$1" CHARGE_LIMIT_TEST_TERM_AT="$2" CHARGE_LIMIT_TEST_ROOT="$R" CHARGE_LIMIT_TEST_SYSTEMCTL="$MOCK_SC" "${@:3}" >/dev/null 2>&1; }
+sigloop() {  # sig name setup old new cmd...
+  local sig=$1 name=$2 setup=$3 old=$4 new=$5 n=1 bad=0 a=0 b=0 s; shift 5
+  while ((n < 400)); do
+    eval "$setup"; sigrun "$sig" "$n" "$@"; r=$?
+    ((r == 0)) && break
+    I --recover >/dev/null 2>&1
+    s=$(snap)
+    if [[ $s == "$old" ]]; then a=$((a + 1)); elif [[ $s == "$new" ]]; then b=$((b + 1))
+    else bad=$((bad + 1)); echo "    $name: SIG$sig at $n: tree is neither"; fi
+    notxn || { bad=$((bad + 1)); echo "    $name: SIG$sig at $n: journal left"; }
+    [[ -e $R$P/vivobook-charge-limit-helper && ! -e $STATE ]] && { bad=$((bad + 1)); echo "    $name: SIG$sig at $n: helper without a record"; }
+    [[ -e $STATE ]] && ! record_ok && { bad=$((bad + 1)); echo "    $name: SIG$sig at $n: record does not match the files"; }
+    n=$((n + 1))
+  done
+  check "N1 $name: SIG$sig at each of $((n - 1)) checkpoints (then --recover) gives the old or the new tree, record consistent" test "$bad" = 0
+  check "  ...both outcomes seen (undone $a, completed $b)" test "$a" -gt 0 -a "$b" -gt 0
+}
+for sig in INT HUP TERM; do
+  fresh; o=$(snap); I >/dev/null 2>&1; nw=$(snap); sigloop $sig install 'fresh' "$o" "$nw" "$INSTALL"
+  newsrc; fresh; I >/dev/null 2>&1; o=$(snap); IN >/dev/null 2>&1; nw=$(snap); sigloop $sig upgrade 'fresh; I >/dev/null 2>&1' "$o" "$nw" "$NEW/install.sh"
+  fresh; legacy v1.0.0; o=$(snap); I --migrate >/dev/null 2>&1; nw=$(snap); sigloop $sig migration 'fresh; legacy v1.0.0' "$o" "$nw" "$INSTALL" --migrate
+  fresh; I >/dev/null 2>&1; o=$(snap); U >/dev/null 2>&1; nw=$(snap); sigloop $sig uninstall 'fresh; I >/dev/null 2>&1' "$o" "$nw" "$R$P/uninstall.sh"
+done
+# At the commit itself: completed, never undone (a clean tree after a fresh
+# install could hide an undo, so the output is checked too).
+for sig in INT HUP TERM; do
+  for what in install uninstall; do
+    n=1 bad=0 seen=0
+    while ((n < 200)); do
+      fresh; [[ $what == uninstall ]] && I >/dev/null 2>&1
+      cmd=$INSTALL; [[ $what == uninstall ]] && cmd=$R$P/uninstall.sh
+      out=$(env CHARGE_LIMIT_TEST_SIGNAL=$sig CHARGE_LIMIT_TEST_TERM_AT=$n CHARGE_LIMIT_TEST_ROOT="$R" CHARGE_LIMIT_TEST_SYSTEMCTL="$MOCK_SC" "$cmd" 2>&1); r=$?
+      ((r == 0)) && break
+      if grep -qx commit "$R/var/lib/vivobook-charge-limit/txn/journal" 2>/dev/null || grep -q "was committed" <<<"$out"; then
+        seen=$((seen + 1)); grep -q "Failed; rolling back" <<<"$out" && { bad=$((bad + 1)); echo "    $what SIG$sig at $n: rolled back after commit"; }
+      fi
+      n=$((n + 1))
+    done
+    check "N1 $what: SIG$sig after the commit never rolls back ($seen post-commit points)" test "$bad" = 0 -a "$seen" -gt 0
+  done
+done
+
+
+# L4: config ownership survives an upgrade while the file is missing.
+fresh; base=$(snap); I >/dev/null 2>&1; rm "$R/etc/vivobook-charge-limit.conf"
+check "L4 upgrade with the config missing keeps it recorded as ours" \
+  eval 'I >/dev/null 2>&1 && grep -qx $'"'"'conf\t/etc/vivobook-charge-limit.conf'"'"' "$STATE"'
+check "  ...and a second upgrade too" eval 'I >/dev/null 2>&1 && grep -q "^conf" "$STATE"'
+H set 70 >/dev/null 2>&1
+check "  ...the helper recreates it; uninstall removes it: tree back to the pre-install state" \
+  eval 'U >/dev/null 2>&1 && test "$(snap)" = "$base"'
+
+# I3: a config that was already there is used, never adopted.
+fresh; printf '%s\nENABLED=no\nLIMIT=65\n' "$NEWHDR" >"$R/etc/vivobook-charge-limit.conf"; base=$(snap)
+check "I3 install with an existing config uses it (65) but does not record it" \
+  eval 'I >/dev/null 2>&1 && conf_is "ENABLED=no LIMIT=65 " && ! grep -q "^conf" "$STATE"'
+out=$(Uerr); r=$?
+check "  ...uninstall leaves it, says why, tree back as before" \
+  eval 'test $r = 0 && grep -q "there before this installation" <<<"$out" && test "$(snap)" = "$base"'
+fresh; legacy v1.0.0 75; printf '%s\nENABLED=yes\nLIMIT=90\n' "$NEWHDR" >"$R/etc/vivobook-charge-limit.conf"
+check "I3 migration with both configs keeps the new one unowned and removes the verified old one" \
+  eval 'I --migrate >/dev/null 2>&1 && conf_is "ENABLED=yes LIMIT=90 " && test ! -e "$R/etc/charge-limit.conf" && ! grep -q "^conf" "$STATE"'
+
+# I1: unit files and enablement links in every systemd search path.
+for p in etc/systemd/system.attached/$U1 run/systemd/system.attached/$U2 \
+         run/systemd/generator/multi-user.target.wants/$U1 etc/systemd/system.control/default.target.wants/$U2 \
+         run/systemd/transient/graphical.target.requires/$U1 run/systemd/generator.late/sleep.target.upholds/$U2; do
+  fresh; mkdir -p "$R/$(dirname "$p")"; ln -s /dev/null "$R/$p"
+  refused "I1 $p"
+done
+fresh; legacy assem; mkdir -p "$R/run/systemd/generator.late/multi-user.target.wants"
+ln -s /etc/systemd/system/charge-limit.service "$R/run/systemd/generator.late/multi-user.target.wants/charge-limit.service"
+refused "I1 old unit also enabled from /run/systemd/generator.late" --migrate
+
+# I2: a kept unit that runs the removed helper is reported.
+for u in $U1 $U2; do
+  fresh; I >/dev/null 2>&1; echo '# edited' >>"$R/$E/$u"; out=$(Uerr --keep-modified); r=$?
+  check "I2 --keep-modified with $u edited -> 0, says it stays enabled and will fail" \
+    eval 'test $r = 0 && grep -q "$u is kept and still enabled, but runs" <<<"$out"'
+done
+fresh; I >/dev/null 2>&1
+check "I2 no such warning in a normal uninstall" eval '! Uerr | grep -q "still enabled"'
+
+# I5: names starting with ".." in the libexec directory are seen.
+fresh; I >/dev/null 2>&1; echo x >"$R$P/..hidden"; before=$(snap)
+check "I5 upgrade with an unknown $P/..hidden -> refused (3), tree identical" eval 'rc 3 I && test "$(snap)" = "$before"'
+
+# I4: setup runs the plugin's installer as root only if nobody else can change it.
+PLUG=$WORK/plug; PKLOG=$WORK/setup-pkexec.log; PKSTUB=$WORK/pkexec-stub
+printf '#!/bin/bash\necho "$@" >>"%s"\n' "$PKLOG" >"$PKSTUB"; chmod +x "$PKSTUB"
+setup() { CHARGE_LIMIT_TEST_ROOT=$R CHARGE_LIMIT_TEST_PKEXEC=$PKSTUB "$PLUG/bin/charge-limit" setup >/dev/null 2>&1; }
+plug() { chmod -R u+w "$PLUG" 2>/dev/null; rm -rf "$PLUG" "$PKLOG"; mkdir -p "$PLUG"; cp -a "$REPO/bin" "$REPO/system" "$PLUG/"; chmod -R go-w "$PLUG"; }
+plug
+check "I4 setup with a clean plugin folder runs the installer through pkexec" \
+  eval 'setup && grep -qx "/bin/bash $PLUG/system/install.sh" "$PKLOG"'
+for m in 'chmod g+w "$PLUG"' 'chmod g+w "$PLUG/system/install.sh"' 'chmod o+w "$PLUG/system"' 'chmod g+w "$PLUG/system/vivobook-charge-limit-helper"' \
+         'mv "$PLUG/system/install.sh" "$PLUG/i.sh"; ln -s "$PLUG/i.sh" "$PLUG/system/install.sh"'; do
+  plug; eval "$m"
+  check "I4 setup refuses (3) and never calls pkexec after: $m" eval 'rc 3 setup && test ! -e "$PKLOG"'
+done
+chmod -R u+w "$PLUG"; rm -rf "$PLUG"
 
 echo "staged install (DESTDIR, packaging)"
 S=$WORK/stage

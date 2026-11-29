@@ -26,7 +26,9 @@
 #   - Every change is a transaction with an on-disk journal and backups in
 #     /var/lib/vivobook-charge-limit/txn. Each step is journaled (and synced)
 #     before it is made, so even after SIGKILL or a power cut the next run of
-#     this script (any mode) finishes or undoes it. INT/TERM/HUP undo at once.
+#     this script (any mode) finishes or undoes it. INT/TERM/HUP undo at once
+#     (or, once committed, complete). A journal that is not entirely valid is
+#     never acted on: recovery stops with exit 3 and keeps it.
 #   - Uninstall removes only files whose content, mode and owner still match
 #     what was installed. Files changed after installation are kept and listed;
 #     without --keep-modified the uninstall then changes nothing (exit 3).
@@ -34,9 +36,13 @@
 # DESTDIR=/some/dir stages the files there for packaging (no checks, no state,
 # no systemctl, no sysfs write).
 #
-# Exit: 0 ok, 1 failed (rolled back) or not installed, 2 usage,
-#       3 refused: a conflict, an unverifiable file or a modified file
-#         (nothing was changed).
+# Exit: 0 ok, 1 failed (rolled back), interrupted, or not installed; for an
+#         uninstall also: removed, but the threshold could not be put back to
+#         100% (a failed reset, or a helper changed after installation that is
+#         therefore not run), which the message says,
+#       2 usage,
+#       3 refused: a conflict, an unverifiable file, a modified file or an
+#         untrustworthy journal (nothing was changed).
 set -uo pipefail
 umask 022
 
@@ -79,7 +85,7 @@ esac
 
 # Modes: system (root, real paths), stage (DESTDIR), test (fake root, fake
 # systemctl; only for a non-root user, so root always uses the real paths).
-MODE=system ROOT="" SYSTEMCTL=systemctl BUSCTL=busctl FAIL_AT="" KILL_AT="" TERM_AT=""
+MODE=system ROOT="" SYSTEMCTL=systemctl BUSCTL=busctl FAIL_AT="" KILL_AT="" TERM_AT="" TERM_SIG=TERM
 if [[ -n ${CHARGE_LIMIT_TEST_ROOT:-} && $EUID -ne 0 ]]; then
   MODE=test ROOT=$CHARGE_LIMIT_TEST_ROOT
   SYSTEMCTL=${CHARGE_LIMIT_TEST_SYSTEMCTL:?test mode needs CHARGE_LIMIT_TEST_SYSTEMCTL}
@@ -87,6 +93,7 @@ if [[ -n ${CHARGE_LIMIT_TEST_ROOT:-} && $EUID -ne 0 ]]; then
   FAIL_AT=${CHARGE_LIMIT_TEST_FAIL_AT:-}
   KILL_AT=${CHARGE_LIMIT_TEST_KILL_AT:-}
   TERM_AT=${CHARGE_LIMIT_TEST_TERM_AT:-}
+  case ${CHARGE_LIMIT_TEST_SIGNAL:-TERM} in INT | TERM | HUP) TERM_SIG=${CHARGE_LIMIT_TEST_SIGNAL:-TERM} ;; *) exit 2 ;; esac
 elif [[ -n ${DESTDIR:-} ]]; then
   MODE=stage ROOT=$DESTDIR
 elif [[ $EUID -ne 0 ]]; then
@@ -131,9 +138,11 @@ LINKS=(
   "$SYSD/suspend-then-hibernate.target.wants/$NAME-resume.service|$SYSD/$NAME-resume.service"
 )
 # Every place systemd reads unit files, drop-ins or links from.
-UNIT_DIRS=(/etc/systemd/system /etc/systemd/system.control /run/systemd/system /run/systemd/system.control
-  /run/systemd/transient /run/systemd/generator /run/systemd/generator.early /run/systemd/generator.late
-  /usr/local/lib/systemd/system /usr/lib/systemd/system)
+# (systemd-analyze unit-paths, system manager)
+UNIT_DIRS=(/etc/systemd/system.control /run/systemd/system.control /run/systemd/transient
+  /run/systemd/generator.early /etc/systemd/system /etc/systemd/system.attached /run/systemd/system
+  /run/systemd/system.attached /run/systemd/generator /usr/local/lib/systemd/system /usr/lib/systemd/system
+  /run/systemd/generator.late)
 
 # The backend of releases before 1.1.0 (v1.0.0 and the assem.charge-limit plugin).
 OLD_LIBEXEC=/usr/local/libexec/charge-limit
@@ -153,13 +162,14 @@ sha() { sha256sum <"$1" | cut -d' ' -f1; }
 meta() { stat -c '%a %u %g' -- "$1"; }
 durable() { sync -f "$ROOT$STATEDIR" 2>/dev/null || sync; }
 
-# Test hooks: fail a named step, or send ourselves SIGKILL / SIGTERM at the
-# Nth checkpoint (before and after every journaled change, and during replay).
+# Test hooks: fail a named step, or send ourselves SIGKILL, or SIGTERM / SIGINT
+# / SIGHUP (CHARGE_LIMIT_TEST_SIGNAL), at the Nth checkpoint (before and after
+# every journaled change, and during replay).
 CP=0
 checkpoint() {
   CP=$((CP + 1))
   [[ $MODE == test && -n $KILL_AT && $CP == "$KILL_AT" ]] && kill -KILL $$
-  [[ $MODE == test && -n $TERM_AT && $CP == "$TERM_AT" ]] && kill -TERM $$
+  [[ $MODE == test && -n $TERM_AT && $CP == "$TERM_AT" ]] && kill -"$TERM_SIG" $$
   return 0
 }
 step() {
@@ -401,19 +411,159 @@ op_rmdir() {  # only if it is an empty directory
   checkpoint
 }
 
-restore() {  # path backup-number
+# ---------- Journal: load once, validate, then act on that same copy ----------
+# Recovery acts on the journal as root, so before anything is undone or
+# completed the whole journal is read into memory once (JL) and checked; the
+# replay then runs on exactly those lines, never on a second read of the file.
+#   - The file: regular, no NUL or other control byte (tab only), and its last
+#     line complete.
+#   - Every line: one exact form. Each operation has its own list of paths
+#     (an install creates, replaces, removes and makes other things than an
+#     uninstall), so a path that is fine for one operation is refused for
+#     another. Old-release enablement links are removable only if the same
+#     journal declared them first ("oldlink"), and they must have a systemd
+#     unit name (escapes such as \x2d included): the same rule scan_legacy uses.
+#   - Backups: numbered 0, 1, 2, ... in order, one per replaced or removed path;
+#     to undo, each must exist and be what was there (a regular file, or a
+#     symlink to the exact target the link had). Only the next number may also
+#     exist (a copy made just before its journal line).
+# A journal that fails any check (torn, edited, not the installer's) is never
+# replayed or completed, not even in part; it is kept with the backups for the
+# administrator, and the run stops with exit 3.
+UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+UNIT_NAME_RE='[-A-Za-z0-9:_.@\]+'   # characters of a systemd unit name (escapes like \x2d use the backslash)
+OLDLINK_RE="^$SYSD/$UNIT_NAME_RE\\.(wants|requires|upholds)/charge-limit(-resume)?\\.service\$"
+words() { printf ' %s' "$@"; printf ' '; }
+inlist() { [[ $1 == *" $2 "* ]]; }
+_dests=(); for _e in "${FILES[@]}"; do _e=${_e#*|}; _dests+=("${_e%%|*}"); done
+JA_CREATE=$(words "${_dests[@]}" "$RULE" "$CONF" "${LINKS[@]%%|*}")   # install: op_put / op_link
+JA_REPLACE=$(words "${_dests[@]}" "$RULE" "$CONF")                    # install: op_put over a file
+JA_REMOVE_I=$(words "$RULE" "${OLD_FILES[@]}" "$OLD_CONF")            # install: + declared old links
+JA_REMOVE_U=$(words "${_dests[@]}" "$RULE" "$CONF" "${LINKS[@]%%|*}") # uninstall
+JA_LINKS=$(words "${LINKS[@]%%|*}")
+JA_DIRS=" "   # every directory op_mkdir can make (and uninstall later remove)
+for _e in "${_dests[@]}" "$RULE" "${LINKS[@]%%|*}"; do
+  _e=$(dirname "$_e")
+  while [[ $_e != / ]]; do inlist "$JA_DIRS" "$_e" || JA_DIRS+="$_e "; _e=$(dirname "$_e"); done
+done
+unset _e _dests
+link_target() {  # the target an enablement link must have, or nothing
+  local l
+  for l in "${LINKS[@]}"; do [[ ${l%%|*} == "$1" ]] && { echo "${l##*|}"; return; }; done
+  [[ $1 =~ $OLDLINK_RE ]] && echo "$SYSD/${1##*/}"
+}
+
+JL=() J_OK=no J_OP="" J_COMMITTED=no J_MADE=no J_NB=0
+declare -A J_BK=()   # backup number -> path
+load_journal() {  # file: reads it once into JL; 1 (with a reason) if unusable
+  local f=$1
+  JL=() J_OK=no
+  exists "$f" || return 0
+  [[ -f $f && ! -L $f ]] || { warn "the journal is not a regular file"; return 1; }
+  [[ -s $f ]] || return 0
+  LC_ALL=C tr -d '\000' <"$f" | cmp -s - "$f" || { warn "the journal contains a NUL byte"; return 1; }
+  LC_ALL=C grep -aq $'[^\t -~]' "$f" && { warn "the journal contains a control character"; return 1; }
+  [[ $(tail -c 1 "$f" | od -An -c | tr -d ' ') == '\n' ]] || { warn "the journal's last line is incomplete"; return 1; }
+  mapfile -t JL <"$f"
+}
+validate_journal() {  # id: checks JL; sets J_OK J_OP J_COMMITTED J_MADE J_NB J_BK
+  local id=$1 line n=0 nb=0 T=$'\t' P jp jn k b want e oldl=" " backed=" "
+  P="(/[^$T ]+)"   # no spaces: none of our paths has one, and the lists split on them
+  J_OK=no J_OP="" J_COMMITTED=no J_MADE=no J_NB=0 J_BK=()
+  bad() { warn "journal line $n: $1"; return 1; }
+  for line in "${JL[@]}"; do
+    n=$((n + 1))
+    [[ $J_COMMITTED == yes ]] && { bad "an entry after commit"; return 1; }
+    if [[ $line =~ ^statedir$T($UUID_RE)$ ]]; then
+      [[ $n == 1 && ${BASH_REMATCH[1]} == "$id" ]] || { bad "unexpected statedir"; return 1; }
+      J_MADE=yes; continue
+    fi
+    if [[ $line =~ ^begin$T(install|uninstall)$T($UUID_RE)$ ]]; then
+      [[ -z $J_OP && ${BASH_REMATCH[2]} == "$id" ]] || { bad "unexpected begin"; return 1; }
+      J_OP=${BASH_REMATCH[1]}; continue
+    fi
+    [[ -n $J_OP ]] || { bad "an entry before begin"; return 1; }
+    if [[ $line =~ ^create$T$P$ ]]; then
+      [[ $J_OP == install ]] && inlist "$JA_CREATE" "${BASH_REMATCH[1]}" || { bad "not a path this ${J_OP} creates"; return 1; }
+    elif [[ $line =~ ^(replace|remove)$T$P$T(0|[1-9][0-9]{0,4})$ ]]; then
+      k=${BASH_REMATCH[1]} jp=${BASH_REMATCH[2]} jn=${BASH_REMATCH[3]}
+      case $J_OP/$k in
+        install/replace) inlist "$JA_REPLACE" "$jp" ;;
+        install/remove) inlist "$JA_REMOVE_I" "$jp" || inlist "$oldl" "$jp" ;;
+        uninstall/remove) inlist "$JA_REMOVE_U" "$jp" ;;
+        *) false ;;
+      esac || { bad "not a path this ${J_OP} may ${k}"; return 1; }
+      [[ $jn == "$nb" ]] || { bad "backup $jn is out of order (expected $nb)"; return 1; }
+      inlist "$backed" "$jp" && { bad "$jp is backed up twice"; return 1; }
+      backed+="$jp " J_BK[$jn]=$jp nb=$((nb + 1))
+    elif [[ $line =~ ^oldlink$T$P$ ]]; then
+      jp=${BASH_REMATCH[1]}
+      [[ $J_OP == install && $jp =~ $OLDLINK_RE ]] && ! inlist "$oldl" "$jp" \
+        || { bad "not an old-release enablement link"; return 1; }
+      oldl+="$jp "
+    elif [[ $line =~ ^mkdir$T$P$ ]]; then
+      [[ $J_OP == install ]] && inlist "$JA_DIRS" "${BASH_REMATCH[1]}" || { bad "not a directory this ${J_OP} makes"; return 1; }
+    elif [[ $line =~ ^rmdir$T$P$T([0-7]{3,4})$T([0-9]{1,10})$T([0-9]{1,10})$ ]]; then
+      jp=${BASH_REMATCH[1]}
+      case $J_OP in
+        install) [[ $jp == "$OLD_LIBEXEC" ]] ;;
+        uninstall) inlist "$JA_DIRS" "$jp" ;;
+      esac || { bad "not a directory this ${J_OP} removes"; return 1; }
+    elif [[ $line == commit ]]; then
+      J_COMMITTED=yes
+    else
+      bad "not a valid entry"; return 1
+    fi
+  done
+  J_NB=$nb
+  # "statedir" means this transaction created the state directory: only a new
+  # install does that, and its record appears only at commit. Undoing it
+  # deletes the whole directory, so an uncommitted one beside a record (an
+  # existing installation) is not believed.
+  if [[ $J_MADE == yes ]]; then
+    [[ $J_OP == "" || $J_OP == install ]] || { warn "the journal says an uninstall created the state directory"; return 1; }
+    [[ $J_COMMITTED == yes ]] || ! exists "$ROOT$STATE" \
+      || { warn "the journal says this change created the state directory, but an install record exists"; return 1; }
+  fi
+  # Undoing needs every backup, exactly as it was. A committed change is only
+  # completed, which needs none (they may already be deleted).
+  if [[ $J_COMMITTED == no ]] && ((${#JL[@]})); then
+    for ((k = 0; k < nb; k++)); do
+      b=$ROOT$TXN/b/$k jp=${J_BK[$k]}
+      want=$(link_target "$jp")
+      if inlist "$JA_LINKS" "$jp" || inlist "$oldl" "$jp"; then
+        [[ -L $b && $(readlink -- "$b") == "$want" ]] \
+          || { warn "backup $k (of $jp) is missing or is not the link that was there"; return 1; }
+      else
+        [[ -f $b && ! -L $b ]] || { warn "backup $k (of $jp) is missing or is not a regular file"; return 1; }
+      fi
+    done
+    for e in "$ROOT$TXN"/b/* "$ROOT$TXN"/b/.[!.]* "$ROOT$TXN"/b/..?*; do
+      exists "$e" || continue
+      [[ ${e##*/} =~ ^(0|[1-9][0-9]{0,4})$ ]] && ((10#${e##*/} <= nb)) \
+        || { warn "unexpected entry ${e##*/} among the backups"; return 1; }
+    done
+  fi
+  J_OK=yes
+}
+journal_refused() {
+  refuse "The journal of an interrupted change in $TXN cannot be trusted (see above), so it was neither undone nor completed. The journal and its backups (in $TXN/b, numbered as in the journal) are kept as they are. Restore the files by hand if needed, then remove $TXN:" "$TXN/journal"
+}
+
+restore() {  # path backup-number (the backup was validated)
   local d=$ROOT$1 b=$ROOT$TXN/b/$2 t
   t=$(tmpof "$d")
   rm -f -- "$t"
-  exists "$b" || return 0
+  exists "$b" || return 1
   mkdir -p -- "$(dirname "$d")" && cp -a --no-dereference -- "$b" "$t" && mv -fT -- "$t" "$d"
 }
-# Undo every journaled step, newest first. Safe to repeat if interrupted.
+# Undo the validated journal (JL), newest first. Safe to repeat if interrupted:
+# the backups stay until the journal is gone.
 replay_rollback() {
-  local lines=() i kind a b c d ok=0
-  mapfile -t lines <"$J"
-  for ((i = ${#lines[@]} - 1; i >= 0; i--)); do
-    IFS=$'\t' read -r kind a b c d <<<"${lines[$i]}"
+  local i kind a b c d ok=0
+  [[ $J_OK == yes && $J_COMMITTED == no ]] || { warn "  the journal was not validated; nothing was undone"; return 1; }
+  for ((i = ${#JL[@]} - 1; i >= 0; i--)); do
+    IFS=$'\t' read -r kind a b c d <<<"${JL[$i]}"
     case $kind in
       create) rm -f -- "$ROOT$a" "$(tmpof "$ROOT$a")" ;;
       replace | remove) restore "$a" "$b" || { warn "  could not restore $a (copy kept in $TXN/b/$b)"; ok=1; } ;;
@@ -428,16 +578,23 @@ replay_rollback() {
   done
   return "$ok"
 }
-finish_txn() {  # how: install | uninstall | rollback
-  local made=no
-  [[ -f $J ]] && grep -q '^statedir' "$J" && made=yes
-  if [[ $1 == uninstall || ($1 == rollback && $made == yes) ]] && state_dir_id "$STATEDIR" trash >/dev/null; then
+finish_txn() {  # how: install | uninstall | rollback (rollback after a validated journal)
+  if [[ $1 == uninstall || ($1 == rollback && $J_MADE == yes) ]] && state_dir_id "$STATEDIR" trash >/dev/null; then
     # The whole state directory goes: one atomic rename, then delete.
     mv -T -- "$ROOT$STATEDIR" "$ROOT$TRASH" && sync -f "$ROOT/var/lib" 2>/dev/null
     checkpoint
     dispose_dir "$TRASH"
+  elif [[ $1 == rollback ]]; then
+    # Undone: the journal goes first, so a run killed here never finds a
+    # journal without the backups it would need; leftover backups are cleanup.
+    rm -f -- "$J"
+    checkpoint
+    rm -rf -- "$ROOT$TXN/b" "$ROOT$TXN/conf"
+    checkpoint
+    rmdir -- "$ROOT$TXN" 2>/dev/null
+    durable
   else
-    # The journal goes last, so a run killed here leaves nothing to replay.
+    # Committed: the journal goes last, so a run killed here completes again.
     rm -rf -- "$ROOT$TXN/b" "$ROOT$TXN/conf"
     checkpoint
     rm -f -- "$J"
@@ -448,8 +605,36 @@ finish_txn() {  # how: install | uninstall | rollback
   IN_TXN=no
   return 0
 }
-abort() {  # roll back the transaction in progress
+# A committed transaction is only ever completed, never undone: the record
+# already describes the new state (install) or is gone (uninstall).
+complete_committed() {  # op
+  if [[ $1 == uninstall ]]; then
+    rm -f -- "$ROOT$STATE" "$ROOT$STATE.new" || return 1
+  elif [[ -f $ROOT$STATE.new ]]; then
+    mv -f -- "$ROOT$STATE.new" "$ROOT$STATE" || return 1
+  fi
+  finish_txn "$1"
+}
+abort() {  # roll back the transaction in progress (or finish it, if committed)
   trap - INT TERM HUP
+  if ! { load_journal "$J" && validate_journal "$ID"; }; then
+    warn "STOPPED: this run's own journal failed validation, so it was neither undone nor completed. The journal and backups are kept in $TXN; check them, then run: install.sh --recover"
+    sc daemon-reload >/dev/null 2>&1
+    exit 1
+  fi
+  if [[ $J_COMMITTED == yes ]]; then
+    warn "Interrupted after the ${J_OP:-change} was committed; completing it instead of undoing it."
+    if complete_committed "$J_OP"; then
+      sc daemon-reload >/dev/null 2>&1
+      if [[ $J_OP == install && -x $ROOT$HELPER ]] && ! "$ROOT$HELPER" apply >/dev/null 2>&1; then
+        warn "Installed, but the limit could not be applied now. Run: sudo $HELPER apply"
+      fi
+      warn "The ${J_OP:-change} was completed."
+    else
+      warn "COULD NOT COMPLETE. The journal is kept in $TXN; run: install.sh --recover"
+    fi
+    exit 1
+  fi
   warn "Failed; rolling back."
   if replay_rollback; then
     rm -f -- "$ROOT$STATE.new"
@@ -466,7 +651,8 @@ trap '[[ $IN_TXN == yes ]] && abort; exit 1' INT TERM HUP
 
 # Finish (journal says commit) or undo (no commit) an interrupted transaction.
 # Also verifies the state directory and sets ID; refuses (exit 3) if it, or a
-# leftover .new/.old, cannot be identified as ours.
+# leftover .new/.old, cannot be identified as ours, or if its journal cannot
+# be trusted.
 recover() {
   [[ $MODE == stage ]] && return 0
   if exists "$ROOT$STAGING"; then
@@ -481,28 +667,24 @@ recover() {
   ID=$(state_dir_id "$STATEDIR" statedir) || refuse_dir "$STATEDIR"
   [[ -d $ROOT$TXN ]] || return 0
   J=$ROOT$TXN/journal
-  local op=""
-  [[ -f $J ]] && op=$(sed -n 's/^begin\t\([a-z]*\).*/\1/p' "$J" | head -n 1)
-  if [[ -f $J ]] && grep -qx commit "$J"; then
-    if [[ $op == uninstall ]]; then
-      rm -f -- "$ROOT$STATE" "$ROOT$STATE.new"
-    elif [[ -f $ROOT$STATE.new ]]; then
-      mv -f -- "$ROOT$STATE.new" "$ROOT$STATE" || return 1
-    fi
-    finish_txn "$op"
-    say "Completed an interrupted ${op:-change}."
+  { load_journal "$J" && validate_journal "$ID"; } || journal_refused
+  if [[ $J_COMMITTED == yes ]]; then
+    complete_committed "$J_OP" || return 1
+    say "Completed an interrupted ${J_OP:-change}."
   else
-    if [[ -f $J ]]; then
+    if ((${#JL[@]})); then
       replay_rollback || { warn "Could not undo the interrupted change; see $TXN."; return 1; }
     fi
     rm -f -- "$ROOT$STATE.new"
     finish_txn rollback
-    say "Undid an interrupted ${op:-change}."
+    say "Undid an interrupted ${J_OP:-change}."
   fi
   sc daemon-reload >/dev/null 2>&1
   # An interrupted uninstall may have reset the threshold already.
   local h=$ROOT$HELPER
-  [[ -f $ROOT$STATE && -x $h ]] && "$h" apply >/dev/null 2>&1
+  if [[ -f $ROOT$STATE && -x $h ]] && ! "$h" apply >/dev/null 2>&1; then
+    warn "The configured charge limit could not be reapplied after recovery; the battery may charge to 100%. Run: sudo $HELPER apply"
+  fi
   return 0
 }
 
@@ -525,12 +707,11 @@ check_names() {
         else conflict "drop-in directory $p.d exists"; fi
       fi
     done
-    for p in "$ROOT"/etc/systemd/system/*.{wants,requires,upholds}/"$u" \
-             "$ROOT"/run/systemd/system/*.{wants,requires,upholds}/"$u" \
-             "$ROOT"/usr/lib/systemd/system/*.{wants,requires,upholds}/"$u" \
-             "$ROOT"/usr/local/lib/systemd/system/*.{wants,requires,upholds}/"$u"; do
+    for d in "${UNIT_DIRS[@]}"; do
+     for p in "$ROOT$d"/*.{wants,requires,upholds}/"$u"; do
       exists "$p" || continue
       owned_link "${p#"$ROOT"}" || conflict "${p#"$ROOT"} already exists"
+     done
     done
     st=$(sc is-enabled "$u" 2>/dev/null)
     case $st in
@@ -553,17 +734,31 @@ check_names() {
     [[ -d $ROOT$LIBEXEC && ! -L $ROOT$LIBEXEC ]] || conflict "$LIBEXEC exists and is not a directory"
     if [[ " ${S_DIRS[*]} " != *" $LIBEXEC "* ]]; then conflict "$LIBEXEC already exists"
     elif [[ $(meta "$ROOT$LIBEXEC") != "755 $UIDGID" ]]; then conflict "$LIBEXEC changed owner or mode since installation"; fi
-    for p in "$ROOT$LIBEXEC"/* "$ROOT$LIBEXEC"/.[!.]*; do
+    for p in "$ROOT$LIBEXEC"/* "$ROOT$LIBEXEC"/.[!.]* "$ROOT$LIBEXEC"/..?*; do
       exists "$p" || continue
       owned_file "${p#"$ROOT"}" || conflict "${p#"$ROOT"} already exists"
     done
   fi
+  # A released file at our polkit paths is accepted only on the migration path
+  # (no install record; --migrate is then required). During an upgrade only
+  # files in the record are ours, so a rule an administrator copied in later
+  # is a conflict, never something to replace or remove.
   for p in "$POLICY" "$RULE"; do
     exists "$ROOT$p" || continue
-    owned_file "$p" || legacy_file_ok "$p" || conflict "$p already exists"
+    owned_file "$p" && continue
+    [[ $upgrade == no ]] && legacy_file_ok "$p" && continue
+    conflict "$p already exists and was not installed by this installation"
   done
+  # A config that is not ours (not in the record) is never modified. A new
+  # install refuses one that is not exactly in the plugin's own three-line
+  # format; an upgrade leaves such a file alone (it was there before, e.g. kept
+  # by uninstall --keep-config and then edited) and only notes it.
   if exists "$ROOT$CONF" && [[ -z $S_CONF ]] && ! conf_identity "$CONF" "$CONF_HEADER"; then
-    conflict "$CONF already exists and was not written by this plugin"
+    if [[ $upgrade == yes ]]; then
+      NOTES+=("$CONF is not this installation's and not in the plugin's exact format (edited by hand?); it is left as it is and still used")
+    else
+      conflict "$CONF already exists and is not exactly the three lines this plugin writes (header, ENABLED=, LIMIT=, root-owned, 644): edited by hand or not the plugin's"
+    fi
   fi
   [[ $upgrade == no ]] && exists "$ROOT$STATEDIR" && conflict "$STATEDIR already exists"
   for p in "$STAGING" "$TRASH"; do exists "$ROOT$p" && conflict "$p already exists"; done
@@ -576,7 +771,7 @@ check_names() {
 check_parents() {
   [[ $MODE == system ]] || return 0
   local p d seen=" "
-  for p in "$LIBEXEC/x" "$SYSD/x" "$POLICY" "$RULE" "$CONF" "$STATEDIR/x"; do
+  for p in "$LIBEXEC/x" "$SYSD/x" "${LINKS[@]%%|*}" "$POLICY" "$RULE" "$CONF" "$STATEDIR/x"; do
     d=$(dirname "$p")
     while :; do
       if [[ $seen != *" $d "* ]] && exists "$d"; then
@@ -658,7 +853,8 @@ scan_legacy() {
     for p in "$ROOT$SYSD"/*.{wants,requires,upholds}/"$u"; do
       exists "$p" || continue
       target=$SYSD/$u
-      if [[ -L $p && $(readlink -- "$p") == "$target" ]]; then LEG_LINKS+=("${p#"$ROOT"}"); LEG_FOUND=yes
+      if ! [[ ${p#"$ROOT"} =~ $OLDLINK_RE ]]; then AMBIG+=("${p#"$ROOT"} is in a directory whose name is not a systemd unit name")
+      elif [[ -L $p && $(readlink -- "$p") == "$target" ]]; then LEG_LINKS+=("${p#"$ROOT"}"); LEG_FOUND=yes
       else AMBIG+=("${p#"$ROOT"} is not the link the old installer made"); fi
     done
   done
@@ -669,8 +865,11 @@ scan_legacy() {
         [[ $d == "$SYSD" ]] && continue
         exists "$ROOT$d/$u" && AMBIG+=("$d/$u also exists")
       done
-      for p in "$ROOT"/{run,usr/lib,usr/local/lib}/systemd/system/*.{wants,requires,upholds}/"$u"; do
-        exists "$p" && AMBIG+=("${p#"$ROOT"} also enables the old unit")
+      for d in "${UNIT_DIRS[@]}"; do
+        [[ $d == "$SYSD" ]] && continue
+        for p in "$ROOT$d"/*.{wants,requires,upholds}/"$u"; do
+          exists "$p" && AMBIG+=("${p#"$ROOT"} also enables the old unit")
+        done
       done
     done
     for d in "${UNIT_DIRS[@]}"; do
@@ -790,6 +989,8 @@ do_install() {
   begin_txn install || { [[ $IN_TXN == yes ]] && abort; warn "Could not start the transaction; nothing was changed."; exit 1; }
   if [[ $LEG_FOUND == yes ]]; then
     step migrate || abort
+    # Declared first: the journal may then remove exactly these old links.
+    for l in "${LEG_LINKS[@]}"; do jw oldlink "$l" || abort; done
     for l in "${LEG_LINKS[@]}"; do op_remove "$l" || abort; done
     for p in "${LEG_RM[@]}"; do [[ $p == "$OLD_CONF" ]] || op_remove "$p" || abort; done
     op_rmdir "$OLD_LIBEXEC" || abort
@@ -808,17 +1009,27 @@ do_install() {
     op_remove "$RULE" || abort
   fi
   step config || abort
+  # The config is ours only if this installation created it (or carried it
+  # over from a verified old backend). Ownership survives upgrades even while
+  # the file is missing: the helper recreates the same path with the same
+  # verifiable content. A config that was already there (for example kept by
+  # uninstall --keep-config) is used, but never adopted, so uninstall leaves it.
   NEW_CONF_OWNED=yes
   if [[ $upgrade == yes && -n $S_CONF ]]; then
-    exists "$ROOT$CONF" || { NEW_CONF_OWNED=""; say "    no $CONF (choose a limit in the popup to create it)"; }
+    exists "$ROOT$CONF" || say "    no $CONF (choose a limit in the popup to create it)"
+  elif exists "$ROOT$CONF"; then
+    NEW_CONF_OWNED=""
+    say "    using the existing $CONF; it is not recorded as installed, so uninstall will leave it"
+    if [[ $LEG_CONF == yes ]]; then
+      op_remove "$OLD_CONF" || abort
+      say "    removed the old $OLD_CONF (ENABLED=$OLD_ENABLED, LIMIT=$OLD_LIMIT); $CONF takes precedence"
+    fi
   elif [[ $LEG_CONF == yes ]]; then
     cfg=$ROOT$TXN/conf
     printf '%s\nENABLED=%s\nLIMIT=%s\n' "$CONF_HEADER" "$OLD_ENABLED" "$OLD_LIMIT" >"$cfg" || abort
     op_put "$cfg" "$CONF" 644 || abort
     op_remove "$OLD_CONF" || abort
     say "    carried over the old setting (ENABLED=$OLD_ENABLED, LIMIT=$OLD_LIMIT)"
-  elif exists "$ROOT$CONF"; then
-    say "    keeping $CONF from an earlier install"
   else
     cfg=$ROOT$TXN/conf
     printf '%s\nENABLED=yes\nLIMIT=%s\n' "$CONF_HEADER" "$((10#$LIMIT))" >"$cfg" || abort
@@ -840,6 +1051,7 @@ do_install() {
   jw commit || abort
   mv -f -- "$ROOT$STATE.new" "$ROOT$STATE" || abort
   checkpoint
+  IN_TXN=no   # committed: from here an interruption is finished by the next run (recover)
   finish_txn install
 
   [[ $MODE == test ]] && H=$ROOT$HELPER || H=$HELPER
@@ -880,16 +1092,42 @@ do_uninstall() {
     refuse "These were changed after installation. Restore them, or rerun with --keep-modified to leave them in place:" "${kept[@]}"
   fi
 
-  # Back to 100% first, with the helper we installed (if unchanged).
-  RESET=no
-  if [[ $KEEP_LIMIT == no && " ${remove_files[*]} " == *" $HELPER "* ]]; then
-    if "$ROOT$HELPER" reset >/dev/null; then RESET=yes; else warn "Could not reset the limit to 100%."; status=1; fi
+  # A kept unit stays enabled; say when the helper it runs is going away.
+  local u limit_msg=""
+  if [[ " ${remove_files[*]} " == *" $HELPER "* ]]; then
+    for u in "${UNITS[@]}"; do
+      [[ -n ${S_FILE[$SYSD/$u]:-} && " ${remove_files[*]} " != *" $SYSD/$u "* ]] && exists "$ROOT$SYSD/$u" \
+        && kept+=("$SYSD/$u is kept and still enabled, but runs $HELPER, which is removed: it will fail at boot or resume. Disable or edit $u.")
+    done
   fi
-  reapply() { [[ $RESET == yes && -x $ROOT$HELPER ]] && "$ROOT$HELPER" apply >/dev/null 2>&1; }
+
+  # The threshold goes back to 100% inside the transaction, so a failure or
+  # signal from here on rolls back and reapplies the limit (abort), and a
+  # SIGKILL is undone by the next run, which also reapplies it (recover).
+  RESET=no
+  reapply() {
+    [[ $RESET == yes ]] || return 0
+    if [[ -x $ROOT$HELPER ]] && "$ROOT$HELPER" apply >/dev/null 2>&1; then
+      warn "The configured charge limit was reapplied."
+    else
+      warn "The configured charge limit could NOT be reapplied; the battery now charges to 100%. Run: sudo $HELPER apply"
+    fi
+  }
   AFTER_ROLLBACK=reapply
 
   say "Removing $NAME:"
   begin_txn uninstall || { [[ $IN_TXN == yes ]] && abort; warn "Could not start the transaction; nothing was changed."; exit 1; }
+  step reset || abort
+  if [[ $KEEP_LIMIT == yes ]]; then
+    limit_msg="The battery threshold was left as it is (--keep-limit)."
+  elif [[ " ${remove_files[*]} " == *" $HELPER "* ]]; then
+    if "$ROOT$HELPER" reset >/dev/null; then RESET=yes
+    else status=1; limit_msg="The battery threshold could NOT be reset to 100% (see above); it is still limited."; fi
+  else
+    # The helper was changed after installation: it is not ours to run as root.
+    status=1
+    limit_msg="The battery threshold was NOT reset to 100%: $HELPER changed after installation, so it was not run. It is still limited; write 100 to charge_control_end_threshold yourself."
+  fi
   step links || abort
   for p in "${remove_links[@]}"; do op_remove "$p" || abort; done
   step files || abort
@@ -898,6 +1136,8 @@ do_uninstall() {
   if [[ -n $S_CONF && $KEEP_CONFIG == no ]] && exists "$ROOT$CONF"; then
     if conf_identity "$CONF" "$CONF_HEADER"; then op_remove "$CONF" || abort
     else kept+=("$CONF (changed by hand)"); fi
+  elif [[ -z $S_CONF ]] && exists "$ROOT$CONF"; then
+    kept+=("$CONF (it was there before this installation)")
   fi
   step dirs || abort
   for ((e = ${#S_DIRS[@]} - 1; e >= 0; e--)); do op_rmdir "${S_DIRS[$e]}" || abort; done
@@ -907,9 +1147,15 @@ do_uninstall() {
   jw commit || abort
   rm -f -- "$ROOT$STATE" || abort
   checkpoint
+  IN_TXN=no   # committed: from here an interruption is finished by the next run (recover)
   finish_txn uninstall
   if ((${#kept[@]})); then warn "Left in place:"; printf '  - %s\n' "${kept[@]}" >&2; fi
-  say "Charge limit removed."
+  if [[ $status == 0 ]]; then
+    say "Charge limit removed.${limit_msg:+ $limit_msg}"
+    [[ $RESET == yes ]] && say "The battery charges to 100% again."
+  else
+    warn "Charge limit removed, with a problem: $limit_msg"
+  fi
   exit "$status"
 }
 

@@ -10,4 +10,8 @@
 #
 # Only files whose content, mode and owner still match the install record are
 # removed. It is a transaction, like the install (see install.sh).
+#
+# Exit: 0 removed (and back to 100% unless --keep-limit); 1 removed, but the
+# threshold could not be put back to 100% (the message says why), or failed
+# and rolled back, or not installed; 2 usage; 3 refused, nothing changed.
 exec /bin/bash "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/install.sh" --uninstall "$@"
